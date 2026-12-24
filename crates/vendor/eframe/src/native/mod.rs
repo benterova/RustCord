@@ -13,7 +13,7 @@ pub(crate) mod winit_integration;
 mod glow_integration;
 
 #[cfg(feature = "glow")]
-pub use glow_integration::DISPLAY_HZ;
+pub use glow_integration::{show_video_frame, DISPLAY_HZ};
 
 #[cfg(feature = "wgpu")]
 mod wgpu_integration;

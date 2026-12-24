@@ -77,6 +77,57 @@ struct GlowWinitRunning<'app> {
 
     /// RustCord: the display's frame interval, and when it was looked up.
     display: Option<(Instant, std::time::Duration)>,
+
+    /// RustCord: the main window's last frame, kept while it shows a video
+    /// (see [`show_video_frame`]).
+    replay: Option<Replay>,
+
+    /// RustCord: when the UI itself has to run next.
+    ui_due: UiDue,
+}
+
+/// When egui asked for the main window's next frame (none: not until something happens).
+type UiDue = Arc<egui::mutex::Mutex<Option<Instant>>>;
+
+fn ui_due_by(due: &UiDue, when: Instant) {
+    let mut due = due.lock();
+    *due = Some(due.map_or(when, |d| d.min(when)));
+}
+
+/// RustCord: a frame as the painter got it, to be drawn again with only its
+/// paint callbacks showing something new.
+struct Replay {
+    size: [u32; 2],
+    pixels_per_point: f32,
+    clear_color: [f32; 4],
+    primitives: Vec<egui::ClippedPrimitive>,
+}
+
+/// RustCord: a paint callback on screen has a new picture to show.
+static VIDEO_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VIDEO_WAKE: std::sync::OnceLock<egui::mutex::Mutex<EventLoopProxy<UserEvent>>> = std::sync::OnceLock::new();
+
+/// RustCord: a video drawn by a paint callback has its next picture (called
+/// from any thread). The window is presented again, but the UI doesn't run
+/// for it: the last frame's shapes are drawn as they are and the callback
+/// draws its new picture. Laying the chat out 30 or 60 times a second for a
+/// video in it costs a tablet far more than the video does. When the UI is
+/// due anyway (input, an animation), its frame shows the picture instead.
+pub fn show_video_frame(ctx: &egui::Context) {
+    // (Already asked for and not shown yet: that frame will show this picture.)
+    if VIDEO_FRAME.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    if let Some(wake) = VIDEO_WAKE.get() {
+        let cumulative_pass_nr = ctx.cumulative_pass_nr_for(ViewportId::ROOT);
+        wake.lock()
+            .send_event(UserEvent::RequestRepaint {
+                viewport_id: ViewportId::ROOT,
+                when: Instant::now(),
+                cumulative_pass_nr,
+            })
+            .ok();
+    }
 }
 
 /// RustCord: the refresh rate (Hz) frames are paced to; 0, the default, uses
@@ -339,13 +390,17 @@ impl<'app> GlowWinitApp<'app> {
             None,
         );
 
+        let ui_due = UiDue::default();
         {
             let event_loop_proxy = self.repaint_proxy.clone();
+            VIDEO_WAKE.get_or_init(|| egui::mutex::Mutex::new(event_loop_proxy.lock().clone()));
+            let ui_due = ui_due.clone();
             integration
                 .egui_ctx
                 .set_request_repaint_callback(move |info| {
                     log::trace!("request_repaint_callback: {info:?}");
                     let when = Instant::now() + info.delay;
+                    ui_due_by(&ui_due, when);
                     let cumulative_pass_nr = info.current_cumulative_pass_nr;
                     event_loop_proxy
                         .lock()
@@ -439,6 +494,8 @@ impl<'app> GlowWinitApp<'app> {
             on_screen: Default::default(),
             pace: Default::default(),
             display: None,
+            replay: None,
+            ui_due,
         }))
     }
 }
@@ -569,6 +626,7 @@ impl<'app> WinitApp for GlowWinitApp<'app> {
         use super::winit_integration;
 
         if let Some(running) = &self.running {
+            ui_due_by(&running.ui_due, Instant::now());
             let mut glutin = running.glutin.borrow_mut();
             if let Some(viewport_id) = glutin.viewport_from_window.get(&event.window_id).copied() {
                 if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
@@ -618,6 +676,16 @@ impl<'app> GlowWinitRunning<'app> {
         }
         let started = Instant::now();
         let interval = self.frame_interval(viewport_id);
+        let video_frame = viewport_id == ViewportId::ROOT
+            && VIDEO_FRAME.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if video_frame && self.replay(started, interval)? {
+            // (Video frames share the window's timer with the UI's own next frame.)
+            let due = *self.ui_due.lock();
+            return Ok(due.map_or(EventResult::Wait, |due| EventResult::RepaintAt(window_id, due)));
+        }
+        if viewport_id == ViewportId::ROOT {
+            *self.ui_due.lock() = None;
+        }
 
         #[cfg(feature = "puffin")]
         puffin::GlobalProfiler::lock().new_frame();
@@ -679,6 +747,7 @@ impl<'app> GlowWinitRunning<'app> {
             painter,
             on_screen,
             pace,
+            replay,
             ..
         } = self;
 
@@ -751,7 +820,7 @@ impl<'app> GlowWinitRunning<'app> {
                 last.look.shown = false;
             }
         }
-        let unchanged = hidden || textures_delta.is_empty()
+        let unchanged = hidden || !video_frame && textures_delta.is_empty()
             && !viewport
                 .actions_requested
                 .contains(&ActionRequested::Screenshot)
@@ -790,7 +859,22 @@ impl<'app> GlowWinitRunning<'app> {
                 &textures_delta,
             );
             egui_glow::painter::PaintCounts::add_time(&counts.paint_us, step);
+            if viewport_id == ViewportId::ROOT {
+                // Kept while it holds a video, and only when every texture it
+                // draws with is still there.
+                *replay = (textures_delta.free.is_empty()
+                    && clipped_primitives.iter().any(|p| matches!(p.primitive, egui::epaint::Primitive::Callback(_))))
+                .then_some(Replay {
+                    size: screen_size_in_pixels,
+                    pixels_per_point,
+                    clear_color,
+                    primitives: clipped_primitives,
+                });
+            }
         } else {
+            if !textures_delta.free.is_empty() {
+                *replay = None;
+            }
             egui_glow::painter::PaintCounts::add_time(&counts.check_us, step);
         }
 
@@ -886,6 +970,48 @@ impl<'app> GlowWinitRunning<'app> {
         } else {
             Ok(EventResult::Wait)
         }
+    }
+
+    /// RustCord: present the main window's last frame again for a video's new
+    /// picture. False when the UI has to run: it is due, or that frame can't
+    /// be drawn again.
+    fn replay(&mut self, started: Instant, interval: std::time::Duration) -> Result<bool> {
+        if self.ui_due.lock().is_some_and(|due| due <= started) {
+            return Ok(false);
+        }
+        let mut glutin = self.glutin.borrow_mut();
+        let GlutinWindowContext { viewports, current_gl_context, not_current_gl_context, .. } = &mut *glutin;
+        if viewports.len() != 1 {
+            return Ok(false);
+        }
+        let Some(viewport) = viewports.get(&ViewportId::ROOT) else { return Ok(false) };
+        let (Some(window), Some(surface), Some(last)) = (&viewport.window, &viewport.gl_surface, &self.replay) else { return Ok(false) };
+        // (A window that was resized, or lost its pixels, has no frame in `on_screen`.)
+        let Some(on_screen) = self.on_screen.get_mut(&ViewportId::ROOT) else { return Ok(false) };
+        let size: [u32; 2] = window.inner_size().into();
+        if size != last.size || !viewport.actions_requested.is_empty() || !on_screen.look.shown {
+            return Ok(false);
+        }
+        let counts = &egui_glow::painter::PAINTED;
+        let step = Instant::now();
+        change_gl_context(current_gl_context, not_current_gl_context, surface);
+        let mut painter = self.painter.borrow_mut();
+        painter.clear(size, last.clear_color);
+        painter.paint_primitives(size, last.pixels_per_point, &last.primitives);
+        egui_glow::painter::PaintCounts::add_time(&counts.paint_us, step);
+        let work = step.elapsed();
+        let step = Instant::now();
+        let context = current_gl_context
+            .as_ref()
+            .ok_or(egui_glow::PainterError::from("failed to get current context to swap buffers".to_owned()))?;
+        surface.swap_buffers(context)?;
+        egui_glow::painter::PaintCounts::add_time(&counts.swap_us, step);
+        on_screen.at = Instant::now();
+        let pace = self.pace.entry(ViewportId::ROOT).or_insert(Pace { next: started, work });
+        pace.work = work.max(pace.work * 15 / 16);
+        let lead = pace.work * 5 / 4 + std::time::Duration::from_micros(1500);
+        pace.next = Instant::now() + interval.saturating_sub(lead);
+        Ok(true)
     }
 
     /// RustCord: how often the display under the viewport shows a new frame
@@ -1039,6 +1165,7 @@ impl<'app> GlowWinitRunning<'app> {
         }
 
         if event_response.repaint {
+            ui_due_by(&self.ui_due, Instant::now());
             if repaint_asap {
                 EventResult::RepaintNow(window_id)
             } else {
