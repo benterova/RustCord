@@ -295,6 +295,11 @@ impl Install {
     /// The program `install.sh` recorded, when it is the one running.
     #[cfg(target_os = "linux")]
     fn find(_pretend: bool) -> Option<Self> {
+        // This is the tablet's own build (tablet-video): a release from
+        // RustCord's makers must not replace it. Its installer brings new ones.
+        if OWN_BUILD {
+            return None;
+        }
         if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
             return None;
         }
@@ -385,6 +390,10 @@ impl Install {
         }
     }
 }
+
+/// Built by ourselves, with changes that RustCord's releases don't have.
+#[cfg(target_os = "linux")]
+const OWN_BUILD: bool = true;
 
 /// Where `install.sh` records the program it installed:
 /// `~/.local/share/rustcord/install-path` (or under `$XDG_DATA_HOME`).
