@@ -454,6 +454,7 @@ impl AudioPlayer {
     }
 
     /// A paused sink playing `source` (a video's sound, decoded as it plays).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn open_source_sink<S>(&mut self, source: S) -> Result<Sink, String>
     where
         S: Source + Send + 'static,

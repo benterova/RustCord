@@ -100,7 +100,7 @@ impl QuestVideo {
 #[cfg(windows)]
 fn play(bytes: &[u8], start_at: f64, shared: &Arc<Mutex<Shared>>, stop: &Arc<AtomicBool>, ctx: &egui::Context) -> Result<(), String> {
     let mut clock: Option<(std::time::Instant, f64)> = None;
-    crate::video::mp4_frames(bytes, &fit, &mut |ts, img| {
+    crate::video::mp4_frames(bytes, (MAX_W, MAX_H), &fit, &mut |ts, img| {
         if stop.load(Ordering::Relaxed) {
             return false;
         }

@@ -115,6 +115,12 @@ pub fn is_web(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
+/// Whether a web page can be put into RustCord's window at all. WebKitGTK's
+/// can only be into an X11 window: under Wayland there are none.
+pub fn shows_here() -> bool {
+    !cfg!(target_os = "linux") || std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
+}
+
 /// Is `url` the wrapper page itself? Compared as a parsed origin: a prefix test
 /// would also take `https://rustcord.localhost.example.com`.
 fn is_wrapper(url: &str) -> bool {

@@ -166,6 +166,15 @@ fn merged(embeds: &[Embed]) -> Vec<(usize, &Embed, Vec<(usize, &EmbedMedia)>)> {
     out
 }
 
+/// Play a provider's embed (YouTube, Spotify…): in its own player here, or, where
+/// web pages can't be shown in this window (Wayland), at its address in the browser.
+fn play_provider(key: crate::embed_view::Key, channel: Id, src: String, bg: Color32, url: Option<&str>) -> UiAction {
+    match url {
+        Some(url) if !crate::embed_view::shows_here() => UiAction::OpenUrl(url.to_string()),
+        _ => UiAction::PlayEmbed { key, channel, src, bg },
+    }
+}
+
 /// Discord's play pill on a video poster (48 px tall, black at 60 %): a
 /// play icon and, with `external`, an open-in-browser icon; each dims until
 /// hovered. Returns (play clicked, open clicked).
@@ -203,7 +212,7 @@ fn play_pill(ui: &mut Ui, center: egui::Pos2, id: egui::Id, play: bool, external
 /// (with since when), so it can get the webview ready before the click.
 fn hint_player(ctx: &egui::Context) {
     // (High Performance Mode: no webview until the click.)
-    if super::high_performance() {
+    if super::high_performance() || !crate::embed_view::shows_here() {
         return;
     }
     let (id, pass, now) = (egui::Id::new("embed_view_warm"), ctx.cumulative_pass_nr(), ctx.input(|i| i.time));
@@ -470,7 +479,7 @@ impl RustCord {
         let src = crate::embed_view::player_src(provider, &v.url);
         let (play, open) = play_pill(ui, rect.center(), ui.id().with(("embed_play", m.id.0, idx)), src.is_some(), e.url.is_some());
         if let (true, Some(src)) = (play, src) {
-            actions.push(UiAction::PlayEmbed { key, channel: m.channel_id, src, bg: Color32::BLACK });
+            actions.push(play_provider(key, m.channel_id, src, Color32::BLACK, e.url.as_deref()));
         }
         if let (true, Some(url)) = (open, &e.url) {
             actions.push(UiAction::OpenUrl(url.clone()));
@@ -517,7 +526,7 @@ impl RustCord {
             if let Some((link, card_bg)) = self.spotify_player_card(ui, rect, key, e, &cover, &src, actions) {
                 match (link, &e.url) {
                     (true, Some(url)) => actions.push(UiAction::OpenUrl(url.clone())),
-                    _ if resp.clicked() => actions.push(UiAction::PlayEmbed { key, channel: m.channel_id, src, bg: card_bg }),
+                    _ if resp.clicked() => actions.push(play_provider(key, m.channel_id, src, card_bg, e.url.as_deref())),
                     _ => {}
                 }
                 return;
@@ -557,7 +566,7 @@ impl RustCord {
         if let (true, Some(url)) = (open_resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Open in Browser")).clicked(), &e.url) {
             actions.push(UiAction::OpenUrl(url.clone()));
         } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-            actions.push(UiAction::PlayEmbed { key, channel: m.channel_id, src, bg });
+            actions.push(play_provider(key, m.channel_id, src, bg, e.url.as_deref()));
         }
     }
 
@@ -570,14 +579,18 @@ impl RustCord {
         let player = self.video_player.as_ref().filter(|p| p.url == url);
         // Nothing but the black box to show yet?
         let mut bare = true;
-        match player.and_then(|p| p.texture.as_ref()) {
-            Some(tex) => {
-                let ts = tex.size_vec2();
-                let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
-                egui::Image::from_texture(tex).rounding(rounding).paint_at(ui, Rect::from_center_size(rect.center(), ts * scale));
+        match player.filter(|p| p.picture_size().is_some()) {
+            // (Filling the window it covers this box too.)
+            Some(p) if p.fullscreen => {}
+            Some(p) => {
+                p.paint_picture(ui, rect, rounding);
                 bare = false;
             }
             None => {
+                // (A player with no picture yet is told here that it is in view.)
+                if let Some(p) = player {
+                    p.paint_picture(ui, rect, rounding);
+                }
                 if let Some(p) = poster {
                     let image = egui::Image::new(p).rounding(rounding);
                     let poll = image.load_for_size(ui.ctx(), rect.size());
@@ -744,13 +757,11 @@ impl RustCord {
         egui::Area::new(egui::Id::new("video_fullscreen")).order(egui::Order::Tooltip).fixed_pos(screen.min).show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-            let tex = self.video_player.as_ref().and_then(|p| p.texture.as_ref());
-            if let Some(tex) = tex {
-                let ts = tex.size_vec2();
-                let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
-                egui::Image::from_texture(tex).paint_at(ui, Rect::from_center_size(rect.center(), ts * scale));
+            let player = self.video_player.as_ref();
+            if let Some(p) = player {
+                p.paint_picture(ui, rect, 0.0);
             }
-            self.video_overlay(ui, rect, &resp, &url, 0.0, tex.is_none(), &mut actions);
+            self.video_overlay(ui, rect, &resp, &url, 0.0, player.is_none_or(|p| p.picture_size().is_none()), &mut actions);
         });
         for a in actions {
             self.apply_action(a);

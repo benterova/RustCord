@@ -10,19 +10,41 @@
 //! chat.
 //!
 //! One video plays at a time, like Discord.
+//!
+//! On Linux the player is `linux`'s, with one GStreamer pipeline for picture
+//! and sound; what follows here is Windows'.
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::VideoPlayer;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::is_chip_decoder;
+
+#[cfg(not(target_os = "linux"))]
 use crate::audio::AudioPlayer;
+#[cfg(not(target_os = "linux"))]
 use eframe::egui::{self, ColorImage};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "linux"))]
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
+#[cfg(not(target_os = "linux"))]
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_os = "linux"))]
+use std::time::Instant;
 
 /// Largest frame kept (bigger videos are scaled down while decoding).
+#[cfg(not(target_os = "linux"))]
 const MAX_W: usize = 1280;
+#[cfg(not(target_os = "linux"))]
 const MAX_H: usize = 720;
+#[cfg(not(target_os = "linux"))]
 /// Decoded sound waiting to be played: this many blocks at most (~0.5 s).
 const AUDIO_QUEUE: usize = 24;
+#[cfg(not(target_os = "linux"))]
 /// How far the sound may be from the picture (seconds) before it is put back in step.
 const SYNC_SLACK: f64 = 0.15;
 /// A video finished / paused this long is suspended: its decoding threads,
@@ -31,9 +53,11 @@ const SYNC_SLACK: f64 = 0.15;
 const SUSPEND_FINISHED: Duration = Duration::from_secs(10);
 const SUSPEND_PAUSED: Duration = Duration::from_secs(30);
 
+#[cfg(not(target_os = "linux"))]
 /// A block of decoded sound: (seek generation, where it starts in the video in seconds, samples).
 type Block = (u64, f64, Vec<f32>);
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Default)]
 struct Shared {
     /// Newest frame not yet shown.
@@ -52,6 +76,7 @@ struct Shared {
     audio: Option<(u16, u32, Receiver<Block>)>,
 }
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Default)]
 struct Ctl {
     stop: AtomicBool,
@@ -74,6 +99,7 @@ struct Ctl {
     woken: Condvar,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Ctl {
     /// Where the picture is now (seconds), while it is running.
     fn picture_now(&self) -> Option<f64> {
@@ -119,6 +145,7 @@ pub struct VideoState {
     pub error: Option<String>,
 }
 
+#[cfg(not(target_os = "linux"))]
 pub struct VideoPlayer {
     pub url: String,
     shared: Arc<Mutex<Shared>>,
@@ -139,6 +166,7 @@ pub struct VideoPlayer {
     suspended: Option<(VideoState, bool, Option<String>)>,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
         self.ctl.stop.store(true, Ordering::Relaxed);
@@ -149,10 +177,12 @@ impl Drop for VideoPlayer {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn fit(frame: &crate::video::FrameRows) -> ColorImage {
     crate::video::fit_within(frame, MAX_W, MAX_H)
 }
 
+#[cfg(not(target_os = "linux"))]
 /// What to do with the next block of sound.
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -164,6 +194,7 @@ enum Step {
     Wait,
 }
 
+#[cfg(not(target_os = "linux"))]
 /// `behind`: how far the picture is past the block's start (seconds; negative: the block is still to come).
 /// Within [`SYNC_SLACK`] the sound simply plays on. Further off, it is put back in step exactly, and
 /// `exact` says such a correction is under way (or the sound is just starting): then any gap is closed.
@@ -178,6 +209,7 @@ fn step(behind: f64, exact: bool) -> Step {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 /// The video's sound as an audio source: blocks arrive from the decoding
 /// thread; silence while none is ready (never blocking the audio output),
 /// and blocks decoded before the latest seek are skipped. It also keeps the
@@ -197,6 +229,7 @@ struct StreamSource {
     gen: u64,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl StreamSource {
     /// A moment of silence, in whole frames so the channels stay in step.
     fn silence(&self) -> std::vec::IntoIter<f32> {
@@ -204,6 +237,7 @@ impl StreamSource {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Iterator for StreamSource {
     type Item = f32;
 
@@ -253,6 +287,7 @@ impl Iterator for StreamSource {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl rodio::Source for StreamSource {
     fn current_span_len(&self) -> Option<usize> {
         None
@@ -271,6 +306,7 @@ impl rodio::Source for StreamSource {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl VideoPlayer {
     /// Start playing `url`.
     pub fn start(ctx: &egui::Context, url: String, muted: bool, volume: f32) -> Self {
@@ -413,6 +449,19 @@ impl VideoPlayer {
                 }
             }
         }
+    }
+
+    /// The picture's size, once there is one.
+    pub fn picture_size(&self) -> Option<egui::Vec2> {
+        self.texture.as_ref().map(|t| t.size_vec2())
+    }
+
+    /// Draw the picture, as big as fits in the middle of `area`.
+    pub fn paint_picture(&self, ui: &egui::Ui, area: egui::Rect, rounding: f32) {
+        let Some(tex) = &self.texture else { return };
+        let ts = tex.size_vec2();
+        let scale = (area.width() / ts.x).min(area.height() / ts.y);
+        egui::Image::from_texture(tex).rounding(rounding).paint_at(ui, egui::Rect::from_center_size(area.center(), ts * scale));
     }
 
     /// Play / pause (a finished video starts over).
@@ -581,6 +630,7 @@ fn download_to_file(url: &str, stop: &AtomicBool) -> Result<String, DownloadErro
     Ok(path.to_string_lossy().into_owned())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn run(url: &str, local: Option<String>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
     // Stream it; if Windows can't open the address itself, fall back to a
     // downloaded copy on disk (or the one already downloaded before a suspend).
@@ -633,7 +683,7 @@ fn run(url: &str, local: Option<String>, shared: &Arc<Mutex<Shared>>, ctl: &Arc<
 
 /// The sound thread: decodes blocks into a small queue the audio output
 /// drains; a full queue (paused, or simply ahead) makes it wait.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
     let _ = std::thread::Builder::new().name("rustcord-video-audio".into()).spawn(move || {
         let (tx, rx) = sync_channel::<Block>(AUDIO_QUEUE);
@@ -692,7 +742,7 @@ fn spawn_audio(source: String, shared: Arc<Mutex<Shared>>, ctl: Arc<Ctl>) {
 fn spawn_audio(_: String, _: Arc<Mutex<Shared>>, _: Arc<Ctl>) {}
 
 /// Decode from the start (or the pending seek) to the end, at real speed.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn play_once(source: &str, shared: &Arc<Mutex<Shared>>, ctl: &Arc<Ctl>, ctx: &egui::Context) -> Result<(), String> {
     use std::cell::Cell;
     // (wall clock, video time) that frames are paced against.
@@ -794,7 +844,7 @@ pub fn fmt_time(secs: f64) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 mod tests {
     use super::*;
 

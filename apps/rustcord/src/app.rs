@@ -865,6 +865,8 @@ impl RustCord {
         crate::net_images::LruTextures::install(&cc.egui_ctx);
         crate::net_images::FastImages::install(&cc.egui_ctx);
         crate::video::install(&cc.egui_ctx);
+        #[cfg(target_os = "linux")]
+        crate::video_gl::init(cc);
         crate::hotkey::install(&cc.egui_ctx);
         crate::emoji::install_text_emoji(&cc.egui_ctx);
         style::install_fonts(&cc.egui_ctx);
@@ -5879,6 +5881,10 @@ impl RustCord {
         }
         if let Some(p) = &mut self.video_player {
             p.pump(ctx, &mut self.audio);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(gl) = frame.gl() {
+            crate::video_gl::collect_garbage(gl);
         }
         use crate::embed_view::{EmbedView, KEEP_WARM};
         let here = self.current_channel;

@@ -42,6 +42,8 @@ mod captcha_view;
 #[cfg(feature = "memprof")]
 mod memprof;
 mod embed_view;
+#[cfg(target_os = "linux")]
+mod video_gl;
 mod video_player;
 mod net_images;
 mod overlay;
