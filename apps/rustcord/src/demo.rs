@@ -546,6 +546,26 @@ fn scripted_message(id: u64, channel: u64, author: u64, content: &str) -> Value 
         ]);
         return v;
     }
+    // Dev aid: `[[clip:<address>|<width>|<height>|<file or gif>]]`, any clip as an
+    // attachment or a "gifv" embed, for tests with clips of one's own.
+    if let Some(clip) = content.strip_prefix("[[clip:").and_then(|r| r.strip_suffix("]]")) {
+        let mut parts = clip.split('|');
+        let url = parts.next().unwrap_or_default();
+        let mut side = || parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(480);
+        let (w, h) = (side(), side());
+        let name = url.rsplit('/').next().unwrap_or("clip.mp4");
+        let mut v = message(id, channel, author, name);
+        if parts.next() == Some("gif") {
+            v["content"] = json!(url);
+            v["embeds"] = json!([{ "type": "gifv", "url": url, "provider": { "name": "GIPHY" },
+                "thumbnail": { "url": format!("{url}.png"), "width": w, "height": h },
+                "video": { "url": url, "width": w, "height": h } }]);
+        } else {
+            v["attachments"] = json!([{ "id": id.to_string(), "filename": name, "size": 1_000_000, "url": url, "proxy_url": url,
+                "content_type": "video/mp4", "width": w, "height": h }]);
+        }
+        return v;
+    }
     if content.starts_with("[[token]]") {
         // A bot "token card" like the ones crypto-call servers post: author
         // with icon, code chips and emoji, footer, and a row of buttons.
