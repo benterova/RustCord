@@ -559,7 +559,7 @@ fn scripted_message(id: u64, channel: u64, author: u64, content: &str) -> Value 
             v["content"] = json!(url);
             v["embeds"] = json!([{ "type": "gifv", "url": url, "provider": { "name": "GIPHY" },
                 "thumbnail": { "url": format!("{url}.png"), "width": w, "height": h },
-                "video": { "url": url, "width": w, "height": h } }]);
+                "video": { "url": url, "proxy_url": url, "width": w, "height": h } }]);
         } else {
             v["attachments"] = json!([{ "id": id.to_string(), "filename": name, "size": 1_000_000, "url": url, "proxy_url": url,
                 "content_type": "video/mp4", "width": w, "height": h }]);
@@ -1500,7 +1500,9 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                             a
                         })
                         .collect();
-                    v["attachments"] = Value::Array(attachments);
+                    if !attachments.is_empty() {
+                        v["attachments"] = Value::Array(attachments);
+                    }
                     state.remember(&v);
                     dispatch(&em, "MESSAGE_CREATE", v);
                     sleep(Duration::from_millis(1500)).await;
