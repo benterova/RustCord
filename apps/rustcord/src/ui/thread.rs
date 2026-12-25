@@ -393,7 +393,7 @@ impl RustCord {
         let tag = format!("thread-ui:members:{id}:{}", self.ctx.cumulative_pass_nr());
         self.thread_ui.roster = Some(Roster { id, guild, pending: Some(tag.clone()), users: HashSet::new(), removed: HashSet::new(), rows: Vec::new(), dirty: false });
         self.api(&tag, Method::GET, format!("/channels/{id}/thread-members?with_member=true"), None);
-        super::motion::start(&self.ctx, super::members_slide());
+        super::slide_members(&self.ctx, true);
     }
 
     pub(super) fn can_remove_thread_member(&self, id: Id, user: Id) -> bool {

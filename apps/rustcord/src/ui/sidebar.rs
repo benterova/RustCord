@@ -421,8 +421,9 @@ fn rail_row(ui: &mut Ui, size: egui::Vec2, sense: Sense) -> (Rect, Response) {
 /// Discord's white pill at the rail's left edge (top edge, along the top)
 /// beside an icon: `h` tall
 /// for a 40 px icon (selected 40, hovered 20, unread 8, else none), taller
-/// with an icon the Dock has grown.
-fn rail_pill(ui: &Ui, t: &Theme, row: Rect, icon: Rect, h: f32) {
+/// with an icon the Dock has grown. It grows and shrinks to that.
+fn rail_pill(ui: &Ui, t: &Theme, id: egui::Id, row: Rect, icon: Rect, h: f32) {
+    let h = super::switching::pill(ui.ctx(), id, h);
     if h <= 0.0 {
         return;
     }
@@ -513,7 +514,7 @@ fn server_icon(ui: &mut Ui, t: &Theme, a: IconArgs) -> Response {
     } else {
         0.0
     };
-    rail_pill(ui, t, rect, icon_rect, pill);
+    rail_pill(ui, t, resp.id, rect, icon_rect, pill);
     rail_badge(ui, t, icon_rect, a.mentions);
     if a.voice {
         // 16 px dark circle in the top-right corner, cut out of the icon.
@@ -543,7 +544,7 @@ fn rail_button(ui: &mut Ui, t: &Theme, svg: &'static [u8], key: &str, on: bool) 
         // (Discord keeps the icon's colour on hover; only the tile changes.)
         egui::Image::new(super::add_server::tinted_svg(key, svg, t.text_normal)).fit_to_exact_size(made).paint_at(ui, Rect::from_center_size(tile.center(), vec2(20.0, 20.0)));
     });
-    rail_pill(ui, t, rect, drawn, if on { 40.0 } else if resp.hovered() { 20.0 } else { 0.0 });
+    rail_pill(ui, t, resp.id, rect, drawn, if on { 40.0 } else if resp.hovered() { 20.0 } else { 0.0 });
     resp
 }
 
@@ -580,7 +581,7 @@ fn folder_tile(ui: &mut Ui, t: &Theme, color: Color32, icons: &[(Option<String>,
     } else {
         0.0
     };
-    rail_pill(ui, t, rect, drawn, pill);
+    rail_pill(ui, t, resp.id, rect, drawn, pill);
     rail_badge(ui, t, drawn, mentions);
     resp
 }
@@ -932,7 +933,7 @@ impl RustCord {
             ui.painter().text(tile.center(), Align2::CENTER_CENTER, icon::HOURGLASS, icon_font(18.0), t.text_normal);
         });
         let selected = !open && self.current_guild.is_some_and(|g| pending.contains(&g));
-        rail_pill(ui, t, rect, drawn, if selected { 40.0 } else if r.hovered() { 20.0 } else { 0.0 });
+        rail_pill(ui, t, r.id, rect, drawn, if selected { 40.0 } else if r.hovered() { 20.0 } else { 0.0 });
         if rail_tip(r, t, crate::i18n::tr("Pending Applications")).clicked() {
             self.applications.open = !open;
             self.applications.coachmark = None;
@@ -1072,9 +1073,12 @@ impl RustCord {
                     });
                     axis.gap(ui, 6.0);
                 }
+                // (Rows move only where they're drawn as laid out: down the side, without the Dock.)
+                let mut moving = super::switching::Rows::begin(ui, egui::Id::new("rail_rows"));
                 // DMs with unread mentions, newest first, each with its count.
                 for id in self.store.dm_list().into_iter().filter(|c| self.store.mentions(*c) > 0) {
                     let Some(c) = self.store.channels.get(&id) else { continue };
+                    moving.mark(ui, id.0);
                     let name = self.store.label(c);
                     let r = server_icon(
                         ui,
@@ -1101,6 +1105,7 @@ impl RustCord {
                         dm_menu_at = Some((id, r.interact_pointer_pos().unwrap_or(r.rect.right_top())));
                     }
                 }
+                moving.mark(ui, 0);
                 // Favourites server (your favourited channels), right under Home.
                 if self.store.has_favorites_server() {
                     let favs: Vec<Id> = self.store.favorite_channels().iter().filter(|f| !f.category).map(|f| f.id).collect();
@@ -1172,6 +1177,7 @@ impl RustCord {
                     let is_folder = folder_id.is_some();
                     if !is_folder {
                         for g in ids {
+                            moving.mark(ui, g.0);
                             let shown = next_row(ui);
                             let (url, gname) = if shown { icon_for(&self.store, *g) } else { (None, String::new()) };
                             let mentions = guild_mentions(g);
@@ -1223,6 +1229,8 @@ impl RustCord {
                         .unwrap_or(t.accent);
                     let fname = name.clone().unwrap_or_else(|| crate::i18n::tr("Server Folder").into());
                     let expanded = self.expanded_folders.contains(&fid);
+                    // (Not an id a server can have.)
+                    moving.mark(ui, !fid);
                     if expanded {
                         let (rect, r) = rail_row(ui, vec2(72.0, 48.0), Sense::click_and_drag());
                         let header = axis.icon(rect);
@@ -1247,6 +1255,7 @@ impl RustCord {
                         }
                         // Drawn in the BetterFolders column instead, when it's on.
                         for g in ids.iter().filter(|_| bf_inline) {
+                            moving.mark(ui, g.0);
                             let shown = next_row(ui);
                             let (url, gname) = if shown { icon_for(&self.store, *g) } else { (None, String::new()) };
                             let mentions = guild_mentions(g);
@@ -1308,6 +1317,7 @@ impl RustCord {
                         }
                     }
                 }
+                moving.mark(ui, 1);
                 // Discord's "Add a Server" and "Discover" under the servers.
                 if rail_tip(rail_button(ui, &t, super::add_server::RAIL_ADD, "rail-add", false), &t, crate::i18n::tr("Add a Server")).clicked() {
                     add_server = true;
@@ -1315,6 +1325,9 @@ impl RustCord {
                 let discovering = self.discover.is_some();
                 if rail_tip(rail_button(ui, &t, super::add_server::RAIL_DISCOVER, "rail-discover", discovering), &t, crate::i18n::tr("Discover")).clicked() {
                     open_discover = true;
+                }
+                if !axis.horizontal && dock.is_none() {
+                    moving.end(ui, toggle_folder.is_some());
                 }
                 // Discord's bottom padding: the last icon ends 8 px above the panel.
                 // The Dock keeps room for the list to grow into, so the last
@@ -2263,9 +2276,11 @@ impl RustCord {
             Some(Ok(_)) => self.guild_pages.reorder_undo.clear(),
             None => {}
         }
+        let mut moving = super::switching::Rows::begin(ui, egui::Id::new(("channel_rows", gid.0)));
         for row in &rows {
             match row {
                 ChannelRow::Category { id, name } => {
+                    moving.mark(ui, id.0);
                     // Discord: 16 px above a 24 px row, 14 px medium in --channels-default.
                     ui.add_space(16.0);
                     let collapsed = self.collapsed.contains(id);
@@ -2317,6 +2332,7 @@ impl RustCord {
                 // Discord's "Pinned Channels": a category's header without
                 // the chevron or "+" (it doesn't fold, nothing is made in it).
                 ChannelRow::Pinned => {
+                    moving.mark(ui, 0);
                     ui.add_space(16.0);
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
                     let painter = ui.painter_at(r.with_max_x(r.right() - 16.0));
@@ -2329,6 +2345,7 @@ impl RustCord {
                     if category.is_some_and(|p| self.collapsed.contains(&p)) && !selected && !unread && mentions == 0 {
                         continue;
                     }
+                    moving.mark(ui, id.0);
                     let muted = self.store.channel_muted(*id);
                     let resp = thread_row(ui, t, selected, unread, muted, mentions, name, *last);
                     if resp.secondary_clicked() {
@@ -2349,6 +2366,7 @@ impl RustCord {
                     if folded && !selected && !unread && mentions == 0 && !occupied {
                         continue;
                     }
+                    moving.mark(ui, id.0);
                     let glyph = super::channel_icon(*kind);
                     let muted = self.store.channel_muted(*id);
                     let ch = self.store.channels.get(id);
@@ -2605,6 +2623,7 @@ impl RustCord {
                 }
             }
         }
+        moving.end(ui, toggle.is_some());
         if let Some(id) = toggle {
             self.set_category_collapsed(id, !self.collapsed.contains(&id));
         }
@@ -2772,9 +2791,11 @@ impl RustCord {
         let mut wave_dm: Option<Id> = None;
         let mut order = pinned.clone();
         order.extend(self.store.dm_list().into_iter().filter(|id| !pinned.contains(id)));
+        let mut moving = super::switching::Rows::begin(ui, egui::Id::new("dm_rows"));
         for id in order {
             let is_pinned = pinned.contains(&id);
             let Some(c) = self.store.channels.get(&id) else { continue };
+            moving.mark(ui, id.0);
             let name = self.store.label(c);
             let is_group = c.kind == channel_kind::GROUP_DM;
             let recipient = (c.kind == channel_kind::DM).then(|| c.recipients.first()).flatten();

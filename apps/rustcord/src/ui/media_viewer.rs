@@ -123,6 +123,76 @@ fn elided(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32) -
     ui.fonts(|f| f.layout_job(job))
 }
 
+fn from_id() -> egui::Id {
+    egui::Id::new("media_viewer_from")
+}
+
+fn open_id() -> egui::Id {
+    egui::Id::new("media_viewer_open")
+}
+
+/// How far the shown picture is from the middle, while another takes its place.
+fn turn_id() -> egui::Id {
+    egui::Id::new("media_viewer_turn")
+}
+
+/// Where a picture came from in the chat: what shows of it there, whether the
+/// viewer is only now opening, whether it is on its way back, and whether it
+/// fades there because it can't go back into its place (another picture was
+/// turned to, or it is zoomed).
+#[derive(Clone, Copy)]
+struct From {
+    place: Rect,
+    clip: Rect,
+    /// The window then: turned round since, the chat has it elsewhere.
+    screen: Rect,
+    new: bool,
+    leaving: bool,
+    fades: bool,
+}
+
+/// The picture at `place` was clicked: the viewer it opens grows out of it.
+pub(super) fn opens_from(ui: &Ui, place: Rect) {
+    if super::motion::enabled() {
+        let from = From { place, clip: place.intersect(ui.clip_rect()), screen: ui.ctx().screen_rect(), new: true, leaving: false, fades: false };
+        ui.data_mut(|d| d.insert_temp(from_id(), from));
+    }
+}
+
+/// `size` scaled to cover `place` from its middle, as the chat crops pictures.
+fn cover(place: Rect, size: egui::Vec2) -> Rect {
+    let scale = (place.width() / size.x.max(1.0)).max(place.height() / size.y.max(1.0));
+    Rect::from_center_size(place.center(), size * scale)
+}
+
+/// `p` of the way from `a` to `b`.
+fn between(a: Rect, b: Rect, p: f32) -> Rect {
+    Rect::from_min_max(a.min.lerp(b.min, p), a.max.lerp(b.max, p))
+}
+
+/// Where a finger that dragged the pictures by `x` and let go at speed `v`
+/// (points and points a second) takes them: -1 the one before, 1 the next.
+fn turned_by(x: f32, v: f32, width: f32) -> i32 {
+    let far = x.abs() > width * 0.25 && v * x >= 0.0;
+    let flung = v.abs() > 400.0 && v * x > 0.0;
+    if far || flung { if x > 0.0 { -1 } else { 1 } } else { 0 }
+}
+
+#[test]
+fn a_finger_turns_the_pictures_by_way_or_by_speed() {
+    assert_eq!(turned_by(-400.0, 0.0, 1280.0), 1);
+    assert_eq!(turned_by(400.0, 0.0, 1280.0), -1);
+    assert_eq!(turned_by(-60.0, -900.0, 1280.0), 1, "flung");
+    assert_eq!(turned_by(-60.0, 0.0, 1280.0), 0);
+    assert_eq!(turned_by(-400.0, 900.0, 1280.0), 0, "thrown back");
+}
+
+#[test]
+fn a_picture_starts_as_the_chat_crops_it() {
+    let place = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 100.0));
+    assert_eq!(cover(place, vec2(400.0, 200.0)), Rect::from_center_size(place.center(), vec2(200.0, 100.0)));
+}
+
 impl RustCord {
     pub fn media_viewer_ui(&mut self, ctx: &egui::Context) {
         let Some(mut viewer) = self.viewer.take() else { return };
@@ -130,6 +200,22 @@ impl RustCord {
         viewer.index = viewer.index.min(count.saturating_sub(1));
         let v: MediaView = viewer.current().clone();
         let screen = ctx.screen_rect();
+        // Out of its picture in the chat, and back into it.
+        let mut from = ctx.data(|d| d.get_temp::<From>(from_id()));
+        if let Some(f) = from.as_mut().filter(|f| f.new) {
+            f.new = false;
+            super::motion::glide_from(ctx, open_id(), 0.0, 0.0, 1.0, super::motion::Spring::VIEWER_OPEN);
+            super::motion::glide_stop(ctx, turn_id());
+            ctx.data_mut(|d| d.insert_temp(from_id(), *f));
+        }
+        let opening = super::motion::glide_at(ctx, open_id());
+        let leaving = from.is_some_and(|f| f.leaving);
+        if leaving && opening.is_none() {
+            ctx.data_mut(|d| d.remove::<From>(from_id()));
+            return;
+        }
+        let open = opening.unwrap_or(1.0).clamp(0.0, 1.0);
+        let turning = super::motion::glide_at(ctx, turn_id());
         // Discord's 5 × 3 grid, 24 px in from the sides and 36 px from the top
         // and bottom: 40 px rows and columns round the picture, 12 px gaps.
         let grid = Rect::from_min_max(screen.min + vec2(24.0, 36.0), screen.max - vec2(24.0, 36.0));
@@ -141,7 +227,8 @@ impl RustCord {
         let mut more: Option<MoreMenu> = ctx.data(|d| d.get_temp(more_id));
         let (esc, back, ahead) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight)));
         let mut close = false;
-        let mut go: Option<usize> = None;
+        // Another picture, and the side it comes from.
+        let mut go: Option<(usize, f32)> = None;
         let mut tool: Option<Tool> = None;
         let mut more_button = Rect::NOTHING;
         // The message the pictures are from: its author and time at the top, Forward.
@@ -160,9 +247,19 @@ impl RustCord {
         // Shrunk to fit, never blown up (a 256 px avatar stays 256 px).
         let fitted = natural.map(|n| n * (room.width() / n.x).min(room.height() / n.y).min(1.0));
 
-        egui::Area::new(egui::Id::new("media_viewer")).order(Order::Tooltip).fixed_pos(screen.min).show(ctx, |ui| {
-            let (_, scrim) = ui.allocate_exact_size(screen.size(), Sense::click());
+        // A finger (or the mouse) drags from one picture to the next.
+        let sense = if count > 1 && !was_zoomed { Sense::click_and_drag() } else { Sense::click() };
+        let drag_id = turn_id().with("drag");
+        let mut drag = ctx.data(|d| d.get_temp::<f32>(drag_id));
+        let mut turn = 0;
+        egui::Area::new(egui::Id::new("media_viewer")).order(Order::Tooltip).fixed_pos(screen.min).interactable(!leaving).show(ctx, |ui| {
+            if from.is_some() {
+                super::motion::tag(ui, super::motion::Motion::Still, 0);
+            }
+            let start = super::switching::begin(ui);
+            let (_, scrim) = ui.allocate_exact_size(screen.size(), sense);
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(235));
+            let picture_from = super::switching::begin(ui);
 
             // The picture.
             match fitted {
@@ -193,8 +290,41 @@ impl RustCord {
                 }
                 Some(fitted) => {
                     let rect = Rect::from_center_size(room.center(), fitted);
-                    egui::Image::new(uri.clone()).paint_at(ui, rect);
-                    let picture = ui.interact(rect, egui::Id::new("media_viewer_picture"), Sense::click()).on_hover_cursor(CursorIcon::ZoomIn);
+                    let picture = ui.interact(rect, egui::Id::new("media_viewer_picture"), sense).on_hover_cursor(CursorIcon::ZoomIn);
+                    if let Some(hand) = [&scrim, &picture].into_iter().find(|r| r.dragged() || r.drag_stopped()) {
+                        // Caught on its way, it goes on from there.
+                        let x = drag.or(turning).unwrap_or(0.0) + hand.drag_delta().x;
+                        drag = Some(x);
+                        if hand.drag_stopped() {
+                            let speed = ui.input(|i| i.pointer.velocity().x);
+                            turn = turned_by(x, speed, screen.width());
+                            super::motion::glide_from(ui.ctx(), turn_id(), x + turn as f32 * screen.width(), speed, 0.0, super::motion::Spring::VIEWER_OPEN);
+                        }
+                    }
+                    let aside = drag.or(turning).unwrap_or(0.0);
+                    let image = egui::Image::new(uri.clone());
+                    match from.filter(|f| open < 1.0 && !f.fades) {
+                        Some(f) => {
+                            let at = between(cover(f.place, fitted), rect, open);
+                            let mut part = ui.new_child(egui::UiBuilder::new().max_rect(at));
+                            part.set_clip_rect(between(f.clip, screen, open));
+                            image.paint_at(&part, at);
+                        }
+                        None => image.paint_at(ui, rect.translate(vec2(aside, 0.0))),
+                    }
+                    if aside != 0.0 && count > 1 {
+                        // The one beside it, going round.
+                        let beside = &viewer.items[(viewer.index + if aside > 0.0 { count - 1 } else { 1 }) % count];
+                        let image = egui::Image::new(super::anim(&beside.image));
+                        let size = match image.load_for_size(ctx, room.size()) {
+                            Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture.size),
+                            _ => None,
+                        };
+                        if let Some(n) = size {
+                            let fitted = n * (room.width() / n.x).min(room.height() / n.y).min(1.0);
+                            image.paint_at(ui, Rect::from_center_size(room.center() + vec2(aside - aside.signum() * screen.width(), 0.0), fitted));
+                        }
+                    }
                     if picture.clicked() {
                         zoom = ZOOM;
                     }
@@ -207,6 +337,8 @@ impl RustCord {
                     close |= scrim.clicked();
                 }
             }
+
+            let picture_to = super::switching::begin(ui);
 
             // Top left: who sent it, and when (not clickable, like Discord's).
             if let Some(m) = &source {
@@ -275,10 +407,10 @@ impl RustCord {
             if count > 1 {
                 let y = grid.center().y - 20.0;
                 if round_button(ui, Rect::from_min_size(pos2(grid.left(), y), vec2(40.0, 40.0)), egui::Id::new("media_viewer_prev"), icon::ARROW_LEFT, "Previous").clicked() {
-                    go = Some((viewer.index + count - 1) % count);
+                    go = Some(((viewer.index + count - 1) % count, -1.0));
                 }
                 if round_button(ui, Rect::from_min_size(pos2(grid.right() - 40.0, y), vec2(40.0, 40.0)), egui::Id::new("media_viewer_next"), icon::ARROW_RIGHT, "Next").clicked() {
-                    go = Some((viewer.index + 1) % count);
+                    go = Some(((viewer.index + 1) % count, 1.0));
                 }
                 // 40 px thumbnails 2 px apart, 8 px corners at the strip's ends.
                 let width = count as f32 * 42.0 - 2.0;
@@ -301,12 +433,34 @@ impl RustCord {
                     if !current {
                         ui.painter().rect_filled(rect, rounding, Color32::from_black_alpha(128));
                     }
-                    if resp.clicked() {
-                        go = Some(i);
+                    if resp.clicked() && i != viewer.index {
+                        go = Some((i, if i > viewer.index { 1.0 } else { -1.0 }));
                     }
                 }
             }
+            // All but the picture fades with the way it goes.
+            let end = super::switching::begin(ui);
+            super::switching::dim_painted(ui, start, picture_from, open);
+            super::switching::dim_painted(ui, picture_to, end, open);
+            if from.is_some_and(|f| f.fades) {
+                super::switching::dim_painted(ui, picture_from, picture_to, open);
+            }
         });
+        if leaving {
+            self.viewer = Some(viewer);
+            return;
+        }
+        match drag.filter(|_| ctx.input(|i| i.pointer.any_down())) {
+            Some(x) => ctx.data_mut(|d| {
+                d.insert_temp(drag_id, x);
+            }),
+            None => ctx.data_mut(|d| {
+                d.remove::<f32>(drag_id);
+            }),
+        }
+        if turn != 0 {
+            viewer.index = (viewer.index as i32 + turn).rem_euclid(count as i32) as usize;
+        }
 
         // The keys: Escape closes the menu, then zooms out, then closes;
         // the arrows go round the pictures.
@@ -321,9 +475,9 @@ impl RustCord {
         }
         if count > 1 && more.is_none() {
             if back {
-                go = Some((viewer.index + count - 1) % count);
+                go = Some(((viewer.index + count - 1) % count, -1.0));
             } else if ahead {
-                go = Some((viewer.index + 1) % count);
+                go = Some(((viewer.index + 1) % count, 1.0));
             }
         }
 
@@ -408,8 +562,15 @@ impl RustCord {
             }
         }
 
-        if let Some(i) = go {
+        if turn != 0 || go.is_some() {
+            if let Some(f) = from.as_mut() {
+                f.fades = true;
+                ctx.data_mut(|d| d.insert_temp(from_id(), *f));
+            }
+        }
+        if let Some((i, side)) = go {
             viewer.index = i;
+            super::motion::glide_from(ctx, turn_id(), turning.unwrap_or(0.0) + side * screen.width(), 0.0, 0.0, super::motion::Spring::VIEWER_OPEN);
             zoom = 0.0;
             more = None;
         }
@@ -421,6 +582,12 @@ impl RustCord {
                 _ => d.remove::<MoreMenu>(more_id),
             }
         });
+        if let (true, Some(f)) = (close && super::motion::enabled(), from) {
+            super::motion::glide_to(ctx, open_id(), 1.0, 0.0, super::motion::Spring::VIEWER_CLOSE);
+            let fades = f.fades || zoom > 0.0 || f.screen != screen;
+            ctx.data_mut(|d| d.insert_temp(from_id(), From { leaving: true, fades, ..f }));
+            close = false;
+        }
         if !close {
             self.viewer = Some(viewer);
         }

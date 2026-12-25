@@ -74,6 +74,7 @@ mod settings_icons;
 mod shortcuts;
 mod brand_icons;
 mod sidebar;
+mod switching;
 mod slash;
 mod typing_fx;
 pub mod ui_theme;
@@ -156,9 +157,16 @@ fn split_grip(ctx: &egui::Context, edge: Rect) {
     }
 }
 
-/// The member list's slide in, started as it's opened.
-pub fn members_slide() -> egui::Id {
+/// How far the member list is from its place, while it slides in or out.
+fn members_slide() -> egui::Id {
     egui::Id::new("members_slide")
+}
+
+/// The member list was opened (`shown`) or closed: it slides in from the
+/// window's right edge or back out, from where it is if it's still moving.
+pub fn slide_members(ctx: &egui::Context, shown: bool) {
+    let (from, to) = if shown { (MEMBERS, 0.0) } else { (0.0, MEMBERS) };
+    motion::glide_to(ctx, members_slide(), from, to, motion::Spring::SLIDE);
 }
 pub const HEADER: f32 = 48.0;
 /// Space kept free under the server and channel lists for the floating user panel.
@@ -523,7 +531,12 @@ impl RustCord {
                     // panel keeps any overflow and would grow every frame.
                     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full).layout(*ui.layout()));
                     inner.set_clip_rect(full.intersect(ui.clip_rect()));
+                    // Another server's list comes from the side its icon is on.
+                    let shown = egui::Id::new((self.current_guild.map(|g| g.0), self.discover.is_some())).value();
+                    let first = switching::begin(&inner);
                     self.channel_sidebar(&mut inner);
+                    let from = if horizontal { vec2(0.0, -12.0) } else { vec2(-12.0, 0.0) };
+                    switching::arrive(&inner, first, egui::Id::new("sidebar_list"), shown, from);
                     ui.advance_cursor_after_rect(full);
                 });
             // Only a drag of the edge changes the width; saved when it's let go.
@@ -596,6 +609,7 @@ impl RustCord {
             .frame(Frame::none().fill(fill(t.bg_primary)))
             .show(ctx, |ui| {
                 paint_theme_surface(ctx, ui.painter(), ui.max_rect(), 0.0, surface::CHAT, &t);
+                let (shown, first) = (self.main_page_key(), switching::begin(ui));
                 if let Some(g) = onboarding {
                     self.onboarding_page_ui(ui, g)
                 } else if let Some(g) = application {
@@ -613,6 +627,7 @@ impl RustCord {
                 } else {
                     self.chat_ui(ui)
                 }
+                switching::arrive(ui, first, egui::Id::new("main_page"), shown, vec2(0.0, 0.0));
             });
         if let Some(edge) = split_edge {
             split_grip(ctx, edge);
@@ -756,7 +771,7 @@ impl RustCord {
         let ctx = ui.ctx().clone();
         // Opened from the header, the list slides in from the window's right
         // edge (Phoenix); the chat makes room for it at once.
-        let slide = MEMBERS * (1.0 - motion::progress(&ctx, members_slide(), motion::Spring::SLIDE));
+        let slide = motion::glide_at(&ctx, members_slide()).unwrap_or(0.0);
         if in_guild_text && self.mod_view_shown() {
             // Mod View takes the member list's place while it's open.
             SidePanel::right("mod_view")
@@ -818,6 +833,45 @@ impl RustCord {
                     self.dm_profile_panel(ui, &user)
                 });
         }
+    }
+
+    /// The member list on its way out over the chat, which has its room
+    /// already. `area`: the chat's, with its header.
+    fn members_leaving(&mut self, ui: &mut Ui, area: Rect) {
+        let ctx = ui.ctx().clone();
+        let Some(slide) = motion::glide_at(&ctx, members_slide()) else { return };
+        let Some(c) = self.current_channel.and_then(|c| self.store.channels.get(&c)) else { return };
+        let (id, kind, server) = (c.id, c.kind, c.guild_id.is_some());
+        let group = kind == channel_kind::GROUP_DM && !self.prefs.show_group_members;
+        let members = server && channel_kind::is_text(kind) && !self.is_thread(id) && !self.prefs.show_members && !self.mod_view_shown();
+        if !(group || members) || self.search.is_some() || self.split_thread().is_some() || self.guild_page_active() {
+            return;
+        }
+        let t = self.theme.clone();
+        let place = Rect::from_min_max(pos2(area.right() - MEMBERS, area.top() + HEADER), area.max);
+        let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("members_leaving").max_rect(place.translate(vec2(slide.max(0.0).round(), 0.0))));
+        inner.set_clip_rect(place.intersect(ui.clip_rect()));
+        let r = inner.max_rect();
+        inner.painter().rect_filled(r, 0.0, t.bg_primary);
+        side_surface(&ctx, &inner, &t);
+        inner.painter().vline(r.left() + 0.5, r.y_range(), Stroke::new(1.0_f32, t.border_subtle));
+        if group {
+            self.group_member_list_ui(&mut inner, id);
+        } else {
+            self.member_list_ui(&mut inner);
+        }
+    }
+
+    /// Which kind of page the window's main part shows: going from one to
+    /// another fades the whole of it in, not only the messages.
+    fn main_page_key(&self) -> u64 {
+        let home = self.current_guild.is_none();
+        let store = self.store_page.map(|p| p as u8);
+        let friends = home && (self.friends_open || self.current_channel.is_none());
+        let page = self.guild_pages.open.map(|(g, page, _)| (g.0, page as u8)).filter(|_| self.guild_page_active());
+        let forum = self.current_channel.and_then(|c| self.store.channels.get(&c)).filter(|c| channel_kind::is_forum(c.kind)).map(|c| c.id.0);
+        let call = self.showing_call_view().then_some(self.current_channel.map(|c| c.0));
+        egui::Id::new((self.discover.is_some(), friends.then_some((store, self.requests_open)), page, forum, call)).value()
     }
 
     /// The floating user panel's height (Discord's --custom-app-panels-height):

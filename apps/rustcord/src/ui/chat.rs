@@ -1473,20 +1473,15 @@ impl RustCord {
     /// Discord offers it).
     pub(super) fn toggle_member_list(&mut self, ch: Id) {
         let Some(kind) = self.store.channels.get(&ch).map(|c| (c.kind, c.guild_id.is_some())) else { return };
-        let slide = |on: bool, ctx: &egui::Context| {
-            if on {
-                super::motion::start(ctx, super::members_slide());
-            }
-        };
         match kind {
             (k, true) if channel_kind::is_thread(k) => return self.toggle_thread_roster(ch),
             (_, true) => {
                 self.prefs.show_members = !self.prefs.show_members;
-                slide(self.prefs.show_members, &self.ctx);
+                super::slide_members(&self.ctx, self.prefs.show_members);
             }
             (channel_kind::GROUP_DM, _) => {
                 self.prefs.show_group_members = !self.prefs.show_group_members;
-                slide(self.prefs.show_group_members, &self.ctx);
+                super::slide_members(&self.ctx, self.prefs.show_group_members);
             }
             (channel_kind::DM, _) if super::dm_profile_fits(&self.ctx) => self.prefs.show_dm_profile = !self.prefs.show_dm_profile,
             _ => return,
@@ -1519,6 +1514,12 @@ impl RustCord {
     }
 
     pub fn chat_ui(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect();
+        self.chat_page_ui(ui);
+        self.members_leaving(ui, area);
+    }
+
+    fn chat_page_ui(&mut self, ui: &mut Ui) {
         super::nitro_home::let_go_unless_shown(ui.ctx());
         super::nitro_subscriber::let_go_unless_shown(ui.ctx());
         // A thread RustCord had to fetch before opening it.
@@ -1989,12 +1990,17 @@ impl RustCord {
                 });
         }
 
+        // Another channel's messages, or this one's once they're here.
+        let here = self.store.messages.get(&ch).is_some_and(|m| !m.list.is_empty());
+        let shown = egui::Id::new((ch.0, here)).value();
         CentralPanel::default().frame(Frame::none().fill(t.page(t.bg_primary))).show_inside(ui, |ui| {
             let mut actions = Vec::new();
             let mut editing = self.editing.take();
+            let first = super::switching::begin(ui);
             super::gray_text(ui, true);
             self.message_list(ui, &channel, &name, &mut editing, &mut actions);
             super::gray_text(ui, false);
+            super::switching::arrive(ui, first, egui::Id::new("chat_messages"), shown, vec2(0.0, 0.0));
             self.editing = editing;
             for a in actions {
                 self.apply_action(a);
@@ -4270,6 +4276,7 @@ impl RustCord {
                 ui.interact(chip, egui::Id::new(("alt", a.id)), Sense::hover()).on_hover_text(alt);
             }
             if r.clicked() {
+                super::media_viewer::opens_from(ui, r.rect);
                 actions.push(open(a));
             }
             self.gif_star(ui, r.rect, r.id, || super::gif_star::StarGif::of_attachment(a), actions);
@@ -4370,6 +4377,7 @@ impl RustCord {
                 super::paint_cover(ui, rect, &picture_url(a, cw, ch), rounding);
                 super::note_media(ui, &resp, if proxy.starts_with("bytes://") { proxy } else { &a.url }, &a.url);
                 if resp.clicked() {
+                    super::media_viewer::opens_from(ui, rect);
                     actions.push(open(a));
                 }
                 if let Some(tip) = self.filename_tip(a) {

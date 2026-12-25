@@ -80,6 +80,13 @@ impl Spring {
     pub const SLIDE: Self = Self::critical(47.4);
     /// Fitted to the same recording: a new message fading in, 95 % in 0.2 s.
     pub const FADE: Self = Self::critical(23.7);
+    /// The chat and the channel list on switching, rows making room, a picture
+    /// turned: 95 % there in 0.13 s.
+    pub const SWITCH: Self = Self::critical(36.0);
+    /// A picture opening from its place in the chat, and going back: 95 %
+    /// there in 0.18 s and 0.14 s.
+    pub const VIEWER_OPEN: Self = Self::critical(26.0);
+    pub const VIEWER_CLOSE: Self = Self::critical(34.0);
     /// Phoenix's `press_look` on its buttons (clamped there: it stops at its
     /// target instead of passing it).
     pub const PRESS: Self = Self::new(300.0, 27.0);
@@ -136,10 +143,86 @@ impl Spring {
     }
 }
 
+/// The longest step motion takes in one frame. After a frame that took longer
+/// (a chat laid out for the first time), it goes on from where it was seen.
+const LONGEST_STEP: f64 = 0.034;
+
+/// The time motion runs on, in seconds: it passes like the real one while
+/// frames follow each other, and at most [`LONGEST_STEP`] from one to the next.
+pub fn clock(ctx: &egui::Context) -> f64 {
+    let time = ctx.input(|i| i.time);
+    let id = egui::Id::new("motion_clock");
+    ctx.data_mut(|d| {
+        let (last, clock) = d.get_temp_mut_or(id, (time, 0.0_f64));
+        *clock += (time - *last).clamp(0.0, LONGEST_STEP);
+        *last = time;
+        *clock
+    })
+}
+
+/// A length on its way to `target`.
+#[derive(Clone, Copy)]
+struct Glide {
+    target: f32,
+    /// How far it was from there, how fast it went, and when.
+    x0: f32,
+    v0: f32,
+    since: f64,
+    spring: Spring,
+}
+
+impl Glide {
+    /// Its distance from the target and speed, or `None` once it's there.
+    fn at(&self, now: f64) -> Option<(f32, f32)> {
+        let t = (now - self.since) as f32;
+        let (x, v) = self.spring.solve(self.x0, self.v0, t);
+        let scale = (self.x0.abs() + self.v0.abs() / self.spring.canonical().0).max(1e-3);
+        (t < LONGEST && !self.spring.settled(x / scale, v / scale)).then_some((x, v))
+    }
+}
+
+/// Send the length kept under `id` to `target`: from where it is at the speed
+/// it has if it's still on its way, else from `from`.
+pub fn glide_to(ctx: &egui::Context, id: egui::Id, from: f32, target: f32, spring: Spring) {
+    let now = clock(ctx);
+    let (at, v0) = ctx.data(|d| d.get_temp::<Glide>(id)).and_then(|g| g.at(now).map(|(x, v)| (g.target + x, v))).unwrap_or((from, 0.0));
+    glide_from(ctx, id, at, v0, target, spring);
+}
+
+/// Send the length kept under `id` to `target` from `from`, at speed `v0`.
+pub fn glide_from(ctx: &egui::Context, id: egui::Id, from: f32, v0: f32, target: f32, spring: Spring) {
+    if enabled() {
+        let glide = Glide { target, x0: from - target, v0, since: clock(ctx), spring };
+        ctx.data_mut(|d| d.insert_temp(id, glide));
+        ctx.request_repaint();
+    }
+}
+
+/// Where the length kept under `id` is, asking for frames until it arrives;
+/// `None` when it's at rest.
+pub fn glide_at(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
+    let glide = ctx.data(|d| d.get_temp::<Glide>(id))?;
+    match glide.at(clock(ctx)).filter(|_| enabled()) {
+        Some((x, _)) => {
+            ctx.request_repaint();
+            Some(glide.target + x)
+        }
+        None => {
+            ctx.data_mut(|d| d.remove::<Glide>(id));
+            None
+        }
+    }
+}
+
+/// Forget the length kept under `id`: it is where it was going.
+pub fn glide_stop(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|d| d.remove::<Glide>(id));
+}
+
 /// Start the motion kept under `id` (now), for [`progress`].
 pub fn start(ctx: &egui::Context, id: egui::Id) {
     if enabled() {
-        let now = ctx.input(|i| i.time);
+        let now = clock(ctx);
         ctx.data_mut(|d| d.insert_temp(id, now));
     }
 }
@@ -148,7 +231,7 @@ pub fn start(ctx: &egui::Context, id: egui::Id) {
 /// 1 (1 when none is running), asking for frames until it settles.
 pub fn progress(ctx: &egui::Context, id: egui::Id, spring: Spring) -> f32 {
     let Some(since) = ctx.data(|d| d.get_temp::<f64>(id)) else { return 1.0 };
-    let now = ctx.input(|i| i.time);
+    let now = clock(ctx);
     let (p, done) = spring.progress((now - since) as f32);
     if done || !enabled() {
         ctx.data_mut(|d| d.remove::<f64>(id));
@@ -340,7 +423,7 @@ pub fn tag(ui: &egui::Ui, motion: Motion, key: u64) {
     }
 }
 
-fn fade(shape: &mut egui::Shape, alpha: f32) {
+pub(super) fn fade(shape: &mut egui::Shape, alpha: f32) {
     if alpha < 1.0 {
         adjust_colors(shape, move |c| *c = faded(*c, alpha));
     }
@@ -368,7 +451,7 @@ pub fn end_frame(ctx: &egui::Context) {
         });
         return;
     }
-    let (now, screen, pass) = (ctx.input(|i| i.time), ctx.screen_rect(), ctx.cumulative_pass_nr());
+    let (now, screen, pass) = (clock(ctx), ctx.screen_rect(), ctx.cumulative_pass_nr());
     let textures = ctx.tex_manager();
     // Floating layers drawn this frame or the last, with where they are.
     // (Layers something else is already moving, a drag ghost, are left out.)
@@ -477,6 +560,42 @@ pub fn end_frame(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_length_turns_round_where_it_is_and_comes_to_rest() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("length");
+        let mut time = 0.0;
+        let mut frame = |step: f64, go: Option<f32>| {
+            time += step;
+            let mut at = None;
+            let out = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                if let Some(target) = go {
+                    glide_to(ctx, id, 100.0 - target, target, Spring::SLIDE);
+                }
+                at = glide_at(ctx, id);
+            });
+            (at, out.viewport_output.values().any(|v| v.repaint_delay.is_zero()))
+        };
+        // (egui itself asks for a second frame at the start.)
+        frame(0.0, None);
+        frame(1.0, None);
+        assert_eq!(frame(1.0, None), (None, false));
+        assert_eq!(frame(1.0, Some(100.0)), (Some(0.0), true));
+        // One frame that took half a second is one step.
+        let out = frame(0.5, None).0.expect("on its way");
+        assert!(out > 10.0 && out < 90.0, "{out}");
+        let turned = frame(0.0, Some(0.0)).0.expect("on its way back");
+        assert!((turned - out).abs() < 0.01, "{turned} from {out}");
+        let further = frame(0.004, None).0.expect("still moving");
+        assert!(further > out, "it keeps its speed first: {further} after {out}");
+        let mut frames = 0;
+        while frame(1.0 / 90.0, None).0.is_some() {
+            frames += 1;
+            assert!(frames < 60);
+        }
+        assert_eq!(frame(1.0 / 90.0, None), (None, false), "at rest nothing asks for frames");
+    }
 
     #[test]
     fn ease_out_matches_css() {
