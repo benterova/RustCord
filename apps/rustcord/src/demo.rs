@@ -561,8 +561,13 @@ fn scripted_message(id: u64, channel: u64, author: u64, content: &str) -> Value 
                 "thumbnail": { "url": format!("{url}.png"), "width": w, "height": h },
                 "video": { "url": url, "proxy_url": url, "width": w, "height": h } }]);
         } else {
-            v["attachments"] = json!([{ "id": id.to_string(), "filename": name, "size": 1_000_000, "url": url, "proxy_url": url,
-                "content_type": "video/mp4", "width": w, "height": h }]);
+            // (Several, as `<address>,<address>`; a .png is a picture.)
+            let file = |(i, url): (usize, &str)| {
+                let kind = if url.ends_with(".png") { "image/png" } else { "video/mp4" };
+                json!({ "id": (id + i as u64).to_string(), "filename": url.rsplit('/').next(), "size": 1_000_000, "url": url, "proxy_url": url,
+                    "content_type": kind, "width": w, "height": h })
+            };
+            v["attachments"] = url.split(',').enumerate().map(file).collect();
         }
         return v;
     }

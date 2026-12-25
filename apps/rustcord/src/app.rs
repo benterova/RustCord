@@ -5829,6 +5829,14 @@ fn dev_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
         ("send", _) => dev_action(DevAction::Send(rest.to_string())),
         // `voice-message 3`: the open channel's microphone button held for 3 s (VoiceMessages).
         ("voice-message", [secs, ..]) => dev_action(DevAction::VoiceMessage(*secs)),
+        // `picture /tmp/pic.png`: that file as bytes://pic.png, for `[[clip:…]]`
+        // (pictures from the web need https).
+        ("picture", _) => {
+            let path = std::path::Path::new(rest.trim());
+            if let (Some(name), Ok(bytes)) = (path.file_name(), std::fs::read(path)) {
+                ctx.include_bytes(format!("bytes://{}", name.to_string_lossy()), bytes);
+            }
+        }
         // `drop C:\shots\pic.png`: that file dropped onto the window.
         ("drop", _) => raw.dropped_files.push(egui::DroppedFile { path: Some(rest.trim().into()), ..Default::default() }),
         _ => {}
