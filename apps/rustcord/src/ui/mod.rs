@@ -92,6 +92,7 @@ pub mod switch_accounts;
 pub mod moderation;
 pub mod guild_menu;
 pub mod channel_menu;
+pub(crate) mod text_hold;
 pub(crate) mod text_preview;
 pub(crate) mod activity_invite;
 pub(crate) mod game_mentions;
@@ -3284,9 +3285,15 @@ pub fn a11y(resp: &Response, kind: egui::WidgetType, label: impl std::fmt::Displ
 /// text-muted, white while hovered); 34 px tall, 36 with an icon; hover fill
 /// mod 12 % with 4 px corners.
 pub fn ctx_row(ui: &mut Ui, t: &Theme, left: Option<&str>, label: &str, right: Option<&str>, danger: bool, enabled: bool) -> Response {
-    let label = crate::i18n::tr(label);
     let h = if left.is_some() || right.is_some() { 36.0 } else { 34.0 };
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), dense(h)), if enabled { Sense::click() } else { Sense::hover() });
+    ctx_row_sized(ui, t, left, label, right, danger, enabled, dense(h))
+}
+
+/// The same row, `h` tall.
+#[allow(clippy::too_many_arguments)]
+pub fn ctx_row_sized(ui: &mut Ui, t: &Theme, left: Option<&str>, label: &str, right: Option<&str>, danger: bool, enabled: bool, h: f32) -> Response {
+    let label = crate::i18n::tr(label);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), if enabled { Sense::click() } else { Sense::hover() });
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     a11y(&resp, egui::WidgetType::Button, label);
     let hovered = enabled && resp.hovered();

@@ -24,7 +24,8 @@ egui_extras = { version = "0.29", features = ["image", "gif", "svg", "datepicker
 resvg = { version = "0.37", default-features = false, features = ["raster-images"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Pasting pictures and files into the message box (egui only pastes text).
-arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+# (Without `wayland-data-control` it only speaks X11 on Linux: nothing can be read in a Wayland window.)
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 env_logger = "0.11"
 # READY snapshot cache (zlib) and memory-mapped system fonts.
 flate2 = "1"

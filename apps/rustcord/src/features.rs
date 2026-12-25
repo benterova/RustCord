@@ -133,6 +133,10 @@ pub struct ComposeTools {
     /// The misspelled word that menu was opened on: its byte range in the
     /// draft and the word (suggestions go at the top of the menu).
     pub text_menu_word: Option<(std::ops::Range<usize>, String)>,
+    /// That menu was opened by a finger: its rows are taller.
+    pub text_menu_touch: bool,
+    /// A finger resting on the message box (see `crate::ui::text_hold`).
+    pub text_hold: Option<crate::ui::text_hold::Hold>,
     /// Ctrl+V went down this frame (see `crate::clipboard`).
     pub paste_key: bool,
     /// The composer whose input method is composing a word (preedit text

@@ -73,6 +73,8 @@ impl Popups {
         swap(&mut a.too_long, &mut b.too_long);
         swap(&mut a.text_menu, &mut b.text_menu);
         swap(&mut a.text_menu_word, &mut b.text_menu_word);
+        swap(&mut a.text_menu_touch, &mut b.text_menu_touch);
+        swap(&mut a.text_hold, &mut b.text_hold);
         swap(&mut a.expression, &mut b.expression);
         swap(&mut a.expression_buttons, &mut b.expression_buttons);
         swap(&mut a.composer_rect, &mut b.composer_rect);

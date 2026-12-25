@@ -15,10 +15,14 @@ pub enum Clip {
     Image(Vec<u8>),
 }
 
+fn open() -> Option<arboard::Clipboard> {
+    arboard::Clipboard::new().map_err(|e| log::warn!("the clipboard can't be read: {e}")).ok()
+}
+
 /// The clipboard's contents, files and pictures first (Discord uploads
 /// those rather than pasting any text that came with them).
 pub fn read() -> Option<Clip> {
-    let mut cb = arboard::Clipboard::new().ok()?;
+    let mut cb = open()?;
     if let Ok(files) = cb.get().file_list() {
         if !files.is_empty() {
             return Some(Clip::Files(files));
@@ -34,7 +38,7 @@ pub fn read() -> Option<Clip> {
 
 /// Read only the plain text flavour, even when the clipboard also has a picture.
 pub fn read_text() -> Option<String> {
-    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty()).map(|t| t.replace("\r\n", "\n"))
+    open()?.get_text().ok().filter(|t| !t.is_empty()).map(|t| t.replace("\r\n", "\n"))
 }
 
 /// Just the attachments (files / a picture), or None for text or nothing.

@@ -1302,10 +1302,11 @@ pub(super) fn request_bar(ui: &mut Ui, t: &crate::style::Theme) -> Option<bool> 
     answer
 }
 
-/// A context-menu row with just a label (the message box's Cut / Copy /
-/// Paste); greyed out and inert when `enabled` is false.
-fn text_menu_row(ui: &mut Ui, t: &crate::style::Theme, label: &str, enabled: bool) -> Response {
-    super::ctx_row(ui, t, None, label, None, false, enabled)
+/// How tall `rows` rows of the message box's menu can be for a finger in a
+/// window `height` tall: 44 px, less where they would not all fit.
+fn touch_row_height(height: f32, rows: usize) -> f32 {
+    // (The menu's margins, its lines between groups, and some air.)
+    ((height - 100.0) / rows as f32 - 1.0).clamp(28.0, 44.0)
 }
 
 /// A Discord-style context menu row: icon, label, optional submenu chevron.
@@ -6901,7 +6902,9 @@ impl RustCord {
                         typed_colon = out.cursor_range.map(|c| c.primary.ccursor.index);
                     }
                     // Discord's formatting bar over a mouse selection (last: it can change the draft).
-                    if super::format_bar::floating(ui, &out, id, &mut draft, usize::MAX) {
+                    // (Not with the text menu open: the bar would lie over its rows and take their taps.)
+                    let menu_open = self.compose.text_menu.is_some_and(|(c, ..)| c == ch);
+                    if !menu_open && super::format_bar::floating(ui, &out, id, &mut draft, usize::MAX) {
                         ui.ctx().request_repaint();
                     }
                     ui.set_clip_rect(field_clip);
@@ -7007,9 +7010,26 @@ impl RustCord {
             });
         let composer_frame = resp.response.rect;
         let resp = resp.inner;
-        // Right-click: Discord's Cut / Copy / Paste menu.
-        if resp.secondary_clicked() {
-            let at = resp.interact_pointer_pos().unwrap_or(resp.rect.center());
+        // Right-click: Discord's Cut / Copy / Paste menu. A finger that rests on
+        // the box opens it too, when it is lifted or after egui's 0.8 s.
+        let selection = caret_before.filter(|r| r.primary.index != r.secondary.index);
+        let on_box = resp.is_pointer_button_down_on();
+        let (events, now) = ui.input(|i| (i.events.clone(), i.time));
+        let lifted = super::text_hold::step(&mut self.compose.text_hold, &events, now, on_box, selection);
+        let held = lifted.or_else(|| resp.long_touched().then(|| self.compose.text_hold.take()).flatten());
+        if let Some((h, mut st)) = held.as_ref().zip(TextEdit::load_state(ui.ctx(), id)) {
+            let caret = st.cursor.char_range().map_or(0, |r| r.primary.index);
+            let at = char_to_byte(&draft, caret);
+            clicked_word = crate::spellcheck::misspelled(&draft, None).into_iter().find(|r| at >= r.start && at <= r.end);
+            // The touch has put the caret there. On a selection, that comes back for Cut / Copy.
+            if let Some(r) = h.selection.filter(|r| (r.primary.index.min(r.secondary.index)..=r.primary.index.max(r.secondary.index)).contains(&caret)) {
+                st.cursor.set_char_range(Some(r));
+                st.store(ui.ctx(), id);
+            }
+        }
+        if held.is_some() || resp.secondary_clicked() {
+            let at = held.as_ref().map(|h| h.at).or(resp.interact_pointer_pos()).unwrap_or(resp.rect.center());
+            self.compose.text_menu_touch = held.is_some() || resp.long_touched();
             self.compose.text_menu = Some((ch, at, ui.ctx().cumulative_pass_nr()));
             self.compose.text_menu_word = clicked_word.map(|r| {
                 let word = draft[r.clone()].to_string();
@@ -7371,6 +7391,16 @@ impl RustCord {
         // (The word must still be where it was when the menu opened.)
         let word = self.compose.text_menu_word.clone().filter(|(r, w)| draft.get(r.clone()) == Some(w.as_str()));
         let mut replacement: Option<String> = None;
+        // For a finger: rows of 44 px, as far as they all fit (the on-screen
+        // keyboard takes half the window), and no greyed out ones.
+        let touch = self.compose.text_menu_touch;
+        let row_h = if touch {
+            let fixes = word.as_ref().map_or(0, |(_, w)| 1 + crate::spellcheck::suggestions(w).map_or(1, |l| l.len().max(1)));
+            touch_row_height(ctx.screen_rect().height(), 4 + fixes + if selected { 2 } else { 0 })
+        } else {
+            super::dense(34.0)
+        };
+        let row = |ui: &mut Ui, label: &str, enabled: bool| super::ctx_row_sized(ui, &t, None, label, None, false, enabled, row_h);
         let area = egui::Area::new(egui::Id::new("composer_text_menu"))
             .order(Order::Foreground)
             .fixed_pos(pos)
@@ -7390,42 +7420,45 @@ impl RustCord {
                             match crate::spellcheck::suggestions(word) {
                                 Some(list) if !list.is_empty() => {
                                     for (k, fix) in list.iter().enumerate() {
-                                        if text_menu_row(ui, &t, fix, true).clicked() {
+                                        if row(ui, fix, true).clicked() {
                                             choice = Some(10 + k);
                                             replacement = Some(fix.clone());
                                         }
                                     }
                                 }
                                 Some(_) => {
-                                    text_menu_row(ui, &t, "No suggestions", false);
+                                    row(ui, "No suggestions", false);
                                 }
                                 None => {
-                                    text_menu_row(ui, &t, "Checking…", false);
+                                    row(ui, "Checking…", false);
                                 }
                             }
                             menu_separator(ui, &t);
-                            if text_menu_row(ui, &t, "Add to Dictionary", true).clicked() {
+                            if row(ui, "Add to Dictionary", true).clicked() {
                                 choice = Some(3);
                             }
                             menu_separator(ui, &t);
                         }
-                        for (n, label, enabled) in [(0, "Cut", selected), (1, "Copy", selected), (2, "Paste", true), (5, "Paste as Plain Text", true)] {
-                            if text_menu_row(ui, &t, label, enabled).clicked() {
+                        for (n, label, enabled) in [(0, "Cut", selected), (1, "Copy", selected), (2, "Paste", true), (5, "Paste as Plain Text", true), (6, "Select All", end > 0)] {
+                            if touch && !enabled {
+                                continue;
+                            }
+                            if row(ui, label, enabled).clicked() {
                                 choice = Some(n);
                             }
                         }
                         menu_separator(ui, &t);
                         let on = self.prefs.spellcheck;
-                        let row = text_menu_row(ui, &t, "Spellcheck", true);
+                        let spell = row(ui, "Spellcheck", true);
                         // Discord's menu checkbox: filled blurple with a tick when on.
-                        let boxr = Rect::from_center_size(pos2(row.rect.right() - 18.0, row.rect.center().y), vec2(18.0, 18.0));
+                        let boxr = Rect::from_center_size(pos2(spell.rect.right() - 18.0, spell.rect.center().y), vec2(18.0, 18.0));
                         if on {
                             ui.painter().rect_filled(boxr, 4.0, t.accent);
                             ui.painter().text(boxr.center(), Align2::CENTER_CENTER, icon::CHECK, icon_font(12.0), Color32::WHITE);
                         } else {
                             ui.painter().rect_stroke(boxr.shrink(0.5), 4.0, Stroke::new(1.0_f32, t.interactive_normal));
                         }
-                        if row.clicked() {
+                        if spell.clicked() {
                             choice = Some(4);
                         }
                     });
@@ -7449,6 +7482,12 @@ impl RustCord {
                 self.prefs.spellcheck = !self.prefs.spellcheck;
                 self.save_prefs();
             }
+            Some(6) => {
+                // The menu stays, now with Cut and Copy.
+                let mut st = state.clone().unwrap_or_default();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+                st.store(ctx, id);
+            }
             Some(n) if n >= 10 => {
                 if let (Some((r, _)), Some(fix)) = (&word, replacement) {
                     let before = draft[..r.start].chars().count();
@@ -7467,10 +7506,16 @@ impl RustCord {
                         caret = Some(a + text.chars().count());
                     }
                     Some(clip) => self.add_clip(ch, clip),
-                    None => {}
+                    // Not readable that way (a compositor without data control):
+                    // ask the window for it, as Ctrl + V does. The text
+                    // reaches the box as a paste in the next frame.
+                    None => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
                 }
             }
             None => {}
+        }
+        if choice == Some(6) {
+            ctx.request_repaint();
         }
         if let Some(c) = caret {
             let mut st = state.unwrap_or_default();
@@ -7478,10 +7523,19 @@ impl RustCord {
             st.store(ctx, id);
         }
         let dismissed = ctx.input(|i| i.key_pressed(Key::Escape)) || (area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1);
-        if choice.is_some() || dismissed {
+        // The place it was given: it doesn't move under a finger when the
+        // on-screen keyboard changes the window's height.
+        // (Not before its size is known.)
+        if ctx.cumulative_pass_nr() > opened + 1 {
+            self.compose.text_menu = Some((ch, area.response.rect.min, opened));
+        }
+        // A press in the menu takes the box's focus, and with it the on-screen
+        // keyboard. The box keeps both.
+        ctx.memory_mut(|m| m.request_focus(id));
+        if (choice.is_some() && choice != Some(6)) || dismissed {
             self.compose.text_menu = None;
             self.compose.text_menu_word = None;
-            ctx.memory_mut(|m| m.request_focus(id));
+            self.compose.text_menu_touch = false;
             ctx.request_repaint();
         }
     }
@@ -8312,6 +8366,15 @@ impl RustCord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_menu_fits_a_finger_and_the_window() {
+        assert_eq!(touch_row_height(1280.0, 6), 44.0);
+        // Above the on-screen keyboard (480 px are left), with Cut and Copy, and with five corrections.
+        assert!(touch_row_height(480.0, 6) == 44.0);
+        let h = touch_row_height(480.0, 12);
+        assert!((28.0..44.0).contains(&h) && 12.0 * (h + 1.0) <= 380.0, "{h}");
+    }
 
     #[test]
     fn a_greeting_is_always_the_same_for_a_join() {
