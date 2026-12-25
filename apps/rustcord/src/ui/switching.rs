@@ -30,6 +30,26 @@ fn dim(shape: &mut Shape, alpha: f32) {
     }
 }
 
+/// Move `c` by `by` within `view`, the part of the window it is painted in. A
+/// clip of its own (a name cut off before a badge) moves along; `view`'s stays.
+fn shift(c: &mut ClippedShape, by: Vec2, view: Rect) {
+    c.shape.translate(by);
+    let (mut clip, was) = (c.clip_rect.translate(by), c.clip_rect);
+    if was.left() <= view.left() {
+        clip.min.x = view.left();
+    }
+    if was.top() <= view.top() {
+        clip.min.y = view.top();
+    }
+    if was.right() >= view.right() {
+        clip.max.x = view.right();
+    }
+    if was.bottom() >= view.bottom() {
+        clip.max.y = view.bottom();
+    }
+    c.clip_rect = clip.intersect(view);
+}
+
 /// How many shapes `layer` holds so far: what is painted from here on starts there.
 fn painted(ctx: &egui::Context, layer: LayerId) -> usize {
     ctx.graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0))
@@ -79,13 +99,15 @@ pub fn arrive(ui: &Ui, first: usize, id: Id, key: u64, from: Vec2) {
         if done {
             state.since = None;
         } else {
-            let end = begin(ui);
+            let (end, view) = (begin(ui), ui.clip_rect());
             ctx.graphics_mut(|g| {
                 let list = g.entry(ui.layer_id());
                 for i in first..end {
                     list.mutate_shape(ShapeIdx(i), |c| {
                         dim(&mut c.shape, ARRIVES_AT + (1.0 - ARRIVES_AT) * p);
-                        c.shape.translate(from * (1.0 - p));
+                        if from != Vec2::ZERO {
+                            shift(c, from * (1.0 - p), view);
+                        }
                     });
                 }
             });
@@ -136,6 +158,8 @@ type Last = (u64, Arc<Vec<(u64, f32)>>);
 pub struct Rows {
     id: Id,
     layer: LayerId,
+    /// The part of the window the list shows in.
+    view: Rect,
     marks: Vec<Mark>,
 }
 
@@ -167,7 +191,7 @@ fn places(marks: &[Mark], bottom: f32, was: &HashMap<u64, f32>, p: f32) -> Vec<(
 
 impl Rows {
     pub fn begin(ui: &Ui, id: Id) -> Self {
-        Self { id, layer: ui.layer_id(), marks: Vec::new() }
+        Self { id, layer: ui.layer_id(), view: ui.clip_rect(), marks: Vec::new() }
     }
 
     /// The row `key` is painted from here on.
@@ -253,7 +277,7 @@ impl Rows {
                         if *new {
                             dim(&mut c.shape, p);
                         } else {
-                            c.shape.translate(egui::vec2(0.0, top - mark.top));
+                            shift(c, egui::vec2(0.0, top - mark.top), self.view);
                         }
                         c.clip_rect.max.y = c.clip_rect.max.y.min(*edge);
                     });
@@ -306,7 +330,8 @@ mod tests {
                 for key in rows {
                     list.mark(ui, *key);
                     let (r, _) = ui.allocate_exact_size(vec2(50.0, 20.0), Sense::hover());
-                    ui.painter().rect_filled(r, 0.0, Color32::WHITE);
+                    // (Cut off to its row, as names are.)
+                    ui.painter().with_clip_rect(r).rect_filled(r, 0.0, Color32::WHITE);
                 }
                 list.end(ui, turns);
             });
@@ -339,6 +364,7 @@ mod tests {
             let (rows, more) = frame(&ctx, time, &[1, 2, 3, 4], false);
             let below = rows[3].0.top();
             assert!(below >= last - 0.01 && below <= 60.0, "step {step}: {below}");
+            assert_eq!(rows[3].0, rows[3].1, "step {step}: its own clip goes with it");
             // A new row never shows over the one that makes room for it.
             assert!(rows[1].1.bottom().max(rows[2].1.bottom()) <= below + 0.01 || rows[2].1.height() <= 0.0, "step {step}");
             last = below;
