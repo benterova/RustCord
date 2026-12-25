@@ -3492,7 +3492,10 @@ impl RustCord {
                 // instead of showing that frame.
                 let at_bottom = before.is_none_or(|h| viewport.bottom() >= h + fill - 12.0);
                 if at_bottom && before.is_none_or(|h| (h - content_h).abs() > 0.5) {
-                    new_height = Some(content_h);
+                    // (Not once a finger has begun to pull it up.)
+                    if before.is_none_or(|h| viewport.bottom() >= h + fill - 1.0) {
+                        new_height = Some(content_h);
+                    }
                     ui.ctx().request_discard("chat height changed");
                 }
             });
