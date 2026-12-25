@@ -194,6 +194,18 @@ pub(super) fn page_chat(ctx: &egui::Context, ch: Id, pages: f32) {
     });
 }
 
+/// How far down a chat `height` points high is scrolled at its bottom, in a
+/// view `view` high (a shorter one fills the view, with room left above it).
+fn bottom_offset(height: f32, view: f32) -> f32 {
+    (height - view).max(0.0)
+}
+
+#[test]
+fn the_bottom_of_a_chat_is_where_its_height_says() {
+    assert_eq!(bottom_offset(9936.0, 652.0), 9284.0);
+    assert_eq!(bottom_offset(481.0, 652.0), 0.0);
+}
+
 fn message_scroll_area(ch: Id, follow_bottom: bool) -> ScrollArea {
     crate::ui::scroll::vertical()
         .id_salt(("messages", ch.0))
@@ -3059,7 +3071,10 @@ impl RustCord {
         // (History a jump loaded doesn't follow the bottom: newer pages are
         // put below it as you scroll down to them. Nor does a pass that
         // scrolls to a message focused with the keyboard.)
-        let scroll = message_scroll_area(ch, !restore_ready && !jump_pending && !cm.newer && !self.msg_focus.reveal.get())
+        let follows = !restore_ready && !jump_pending && !cm.newer && !self.msg_focus.reveal.get();
+        // The new height of a chat showing its bottom, when that changed.
+        let mut new_height: Option<f32> = None;
+        let scroll = message_scroll_area(ch, follows)
             .show_viewport(ui, |ui, viewport| {
                 ui.set_style(list_style.clone());
                 ui.set_width(ui.available_width());
@@ -3477,6 +3492,7 @@ impl RustCord {
                 // instead of showing that frame.
                 let at_bottom = before.is_none_or(|h| viewport.bottom() >= h + fill - 12.0);
                 if at_bottom && before.is_none_or(|h| (h - content_h).abs() > 0.5) {
+                    new_height = Some(content_h);
                     ui.ctx().request_discard("chat height changed");
                 }
             });
@@ -3485,7 +3501,14 @@ impl RustCord {
         // and lay the frame out again so it's never drawn shifted. (Asking
         // egui to scroll instead only took effect a frame later, and a wheel
         // scroll in progress cancelled it: the chat leapt up by a page.)
-        if keep_place != 0.0 {
+        if let Some(height) = new_height.filter(|_| follows) {
+            // At the bottom, it goes to the new bottom. (egui went to that of
+            // this pass, with the room left above a short chat; moved on by
+            // the older messages added, the view would be past the end, empty.)
+            let mut state = scroll.state;
+            state.offset.y = bottom_offset(height, scroll.inner_rect.height());
+            state.store(ui.ctx(), scroll.id);
+        } else if keep_place != 0.0 {
             let mut state = scroll.state;
             state.offset.y = (state.offset.y + keep_place).max(0.0);
             state.store(ui.ctx(), scroll.id);
