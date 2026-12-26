@@ -724,6 +724,8 @@ pub struct RustCord {
     tray_usable: bool,
     /// The window is hidden in the notification area.
     window_hidden: bool,
+    /// The window is a Wayland one (see `tray_available`).
+    pub wayland: bool,
     /// Started at sign-in with "Start RustCord minimized" (Windows): the
     /// window goes to the tray once eframe has shown it (see `update`).
     start_minimized: bool,
@@ -906,6 +908,10 @@ impl RustCord {
         let nav = crate::features::load_nav(crate::features::nav_file(session.as_ref().map(|(id, _)| *id)).as_deref());
         let tray = crate::tray::start(cc.egui_ctx.clone());
         let tray_usable = tray.is_some();
+        let wayland = {
+            use wry::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+            cc.display_handle().is_ok_and(|h| matches!(h.as_raw(), RawDisplayHandle::Wayland(_)))
+        };
         let window_file = crate::window_place::file(demo);
         let window_place = crate::window_place::load(window_file.as_deref());
         let gpu = cc.gl.as_ref().map(|gl| {
@@ -1199,6 +1205,7 @@ impl RustCord {
             tray,
             tray_usable,
             window_hidden: false,
+            wayland,
             start_minimized: crate::autostart::started_minimized(),
             quitting: false,
             laid_out_at: None,
@@ -1440,10 +1447,11 @@ impl RustCord {
     }
 
     /// Whether the title bar's X can hide the window in the notification
-    /// area (Windows and Linux; macOS has no tray icon).
+    /// area (Windows and Linux; macOS has no tray icon). Not on Wayland, which
+    /// can't hide a window: there closing it always quits.
     pub fn tray_available(&self) -> bool {
         let window_known = self.hwnd != 0 || !cfg!(windows);
-        cfg!(any(windows, target_os = "linux")) && window_known && self.tray.is_some() && self.tray_usable
+        cfg!(any(windows, target_os = "linux")) && window_known && !self.wayland && self.tray.is_some() && self.tray_usable
     }
 
     /// "Minimize RustCord to System Tray", as Discord does it: closing the

@@ -230,10 +230,37 @@ mod linux {
 
     impl Tray {
         fn send(&self, action: TrayAction) {
+            match action {
+                TrayAction::Quit => quit_for_sure(),
+                TrayAction::Open | TrayAction::About | TrayAction::CheckForUpdates | TrayAction::VoiceSettings => {
+                    // On Wayland only the token of this very click brings the
+                    // window to the front.
+                    if let Some(token) = ksni::current_xdg_activation_token() {
+                        crate::raise::raise(&token);
+                    }
+                }
+                _ => {}
+            }
             let _ = self.tx.send(action);
             // The window may be hidden: wake the UI so it sees the pick.
-            self.ctx.request_repaint();
+            crate::linux::wake(&self.ctx);
         }
+    }
+
+    /// "Quit RustCord" always quits: what is still running after this long
+    /// (a UI thread stuck in a driver, say) is ended without its goodbyes.
+    const QUIT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn quit_for_sure() {
+        let _ = std::thread::Builder::new().name("rustcord-quit".into()).spawn(|| {
+            std::thread::sleep(QUIT_PATIENCE);
+            log::error!("tray: Quit was picked {} s ago and RustCord still runs: ending it", QUIT_PATIENCE.as_secs());
+            log::logger().flush();
+            // Not `exit`: that waits for the same driver. (The panel takes the
+            // icon away when the program leaves the bus.)
+            // SAFETY: ends the process.
+            unsafe { libc::_exit(1) }
+        });
     }
 
     impl ksni::Tray for Tray {
@@ -749,7 +776,7 @@ mod linux {
                         continue;
                     };
                     clicked(target, token.as_deref());
-                    ctx.request_repaint();
+                    crate::linux::wake(ctx);
                 }
                 "NotificationClosed" => {
                     if let Ok((id, _reason)) = message.body().deserialize::<(u32, u32)>() {

@@ -2979,6 +2979,8 @@ impl RustCord {
                     self.prefs.minimize_to_tray = v;
                     self.save_prefs();
                 }
+            } else if self.wayland {
+                note(ui, t, "Closing the window quits RustCord. Switch to another app instead to keep getting messages.");
             } else {
                 note(ui, t, "Clicking X closes RustCord: this desktop doesn't show notification-area icons.");
             }

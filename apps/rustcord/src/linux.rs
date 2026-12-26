@@ -238,7 +238,7 @@ pub fn replace_running() {
             log::info!("RustCord was launched again: closing this one");
             QUIT_ASKED.store(true, Ordering::Relaxed);
             if let Some(ui) = UI.get() {
-                ui.request_repaint();
+                wake(ui);
             }
             continue;
         };
@@ -252,7 +252,7 @@ pub fn replace_running() {
             }
         }
         if let Some(ui) = UI.get() {
-            ui.request_repaint();
+            wake(ui);
         }
     });
     if let Err(e) = spawned {
@@ -264,6 +264,12 @@ pub fn replace_running() {
 /// RustCord to quit.
 pub fn wake_on_quit_request(ui: &eframe::egui::Context) {
     let _ = UI.set(ui.clone());
+}
+
+/// Run the UI now, also when nobody sees the window (it is slow then).
+pub fn wake(ui: &eframe::egui::Context) {
+    eframe::hurry();
+    ui.request_repaint();
 }
 
 /// Each frame: whether another launch asked this RustCord to quit (`true`
