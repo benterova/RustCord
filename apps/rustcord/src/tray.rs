@@ -78,7 +78,7 @@ pub struct Notification {
 #[cfg(windows)]
 pub use win::{ask_other_to_show, ask_others_to_quit, clear_notifications, cloak, flash_taskbar, from_tray, has_taskbar_button, is_foreground, notify, others_running, remove, round_corners, set_badge, set_quitting, set_tray_state, taskbar_restarted, set_window_icons, start, start_minimized, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus, to_tray};
 #[cfg(target_os = "linux")]
-pub use linux::{clear_notifications, notify, remove, set_notify_runtime, set_tray_state, start, take_notification_clicks};
+pub use linux::{clear_notifications, clicked_elsewhere, notify, notify_later, remove, set_notify_runtime, set_tray_state, start, take_notification_clicks};
 #[cfg(target_os = "linux")]
 mod appearance;
 #[cfg(target_os = "linux")]
@@ -511,6 +511,14 @@ mod linux {
         send(n.title, n.text, n.target, n.avatar);
     }
 
+    /// Dev aid: a notification in a while, also when no frame is drawn then.
+    pub fn notify_later(wait: std::time::Duration, n: Notification) {
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            notify(n);
+        });
+    }
+
     fn send(title: String, text: String, target: Option<NotificationTarget>, avatar: Option<String>) {
         let Some(runtime) = RUNTIME.get() else {
             return;
@@ -553,6 +561,11 @@ mod linux {
         // KWin then shows its launch feedback cursor for an app that is already
         // running. KDE bug 509169, fixed upstream after 6.8.4.)
         hints.insert("suppress-sound", zbus::zvariant::Value::from(true));
+        // COSMIC has no such cursor, and its daemon (as eyahOS has it) starts
+        // this entry for a click that comes after RustCord was closed.
+        if std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d.eq_ignore_ascii_case("cosmic"))) {
+            hints.insert("desktop-entry", zbus::zvariant::Value::from("rustcord"));
+        }
         // The sender's avatar as the notification's picture (what Discord's
         // own Linux notifications show): (width, height, row stride, alpha,
         // bits per sample, channels, bytes), as the spec lays it out.
@@ -589,6 +602,7 @@ mod linux {
                 let Some(&oldest) = shown.keys().min() else { break };
                 shown.remove(&oldest);
             }
+            crate::shown::keep(&shown);
         }
         if let Some(key) = key {
             if let Ok(mut map) = replacements().lock() {
@@ -618,6 +632,7 @@ mod linux {
             .map(|mut shown| {
                 let ids: Vec<u32> = shown.keys().copied().collect();
                 shown.clear();
+                crate::shown::keep(&shown);
                 ids
             })
             .unwrap_or_default();
@@ -665,6 +680,39 @@ mod linux {
         });
     }
 
+    /// A notification is off the screen. Where it led, if it was one of ours.
+    fn forget(id: u32) -> Option<Option<NotificationTarget>> {
+        let target = shown().lock().ok().and_then(|mut shown| {
+            let target = shown.remove(&id)?;
+            crate::shown::keep(&shown);
+            Some(target)
+        });
+        if let Ok(mut map) = replacements().lock() {
+            map.retain(|_, value| *value != id);
+        }
+        target
+    }
+
+    /// The window comes to the front at once; the app opens the conversation
+    /// with its next frame, which a window out of sight only draws after that.
+    fn clicked(target: Option<NotificationTarget>, token: Option<&str>) {
+        if let Ok(mut clicks) = clicks().lock() {
+            clicks.push_back(TrayAction::Notification(target));
+        }
+        if let Some(token) = token {
+            crate::raise::raise(token);
+        }
+    }
+
+    /// A click on a notification whose RustCord was closed since: the desktop
+    /// started another, which found this one running and passed the click on.
+    /// (Only here an earlier RustCord's list counts. In the daemon's signals the
+    /// same id can be another app's, if the daemon was restarted since.)
+    pub fn clicked_elsewhere(click: &crate::shown::Clicked) {
+        let target = click.id.and_then(|id| forget(id).unwrap_or_else(|| crate::shown::take_earlier(id)));
+        clicked(target, click.token.as_deref());
+    }
+
     /// The daemon's signals: a click opens what the notification was about,
     /// and closed notifications are forgotten.
     async fn watch_clicks(ctx: &eframe::egui::Context) -> zbus::Result<()> {
@@ -675,6 +723,8 @@ mod linux {
             .interface("org.freedesktop.Notifications")?
             .build();
         let mut signals = zbus::MessageStream::for_match_rule(rule, &connection, None).await?;
+        // The daemon sends the token of a click just before the click itself.
+        let mut token: Option<(u32, String)> = None;
         while let Some(message) = signals.next().await {
             let message = message?;
             let header = message.header();
@@ -682,6 +732,11 @@ mod linux {
                 continue;
             };
             match member.as_str() {
+                "ActivationToken" => {
+                    if let Ok(of) = message.body().deserialize::<(u32, String)>() {
+                        token = Some(of);
+                    }
+                }
                 "ActionInvoked" => {
                     let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
                         continue;
@@ -689,25 +744,16 @@ mod linux {
                     if action != "default" {
                         continue;
                     }
-                    let Some(target) = shown().lock().ok().and_then(|mut shown| shown.remove(&id)) else {
+                    let token = token.take().filter(|(of, _)| *of == id).map(|(_, token)| token);
+                    let Some(target) = forget(id) else {
                         continue;
                     };
-                    if let Ok(mut map) = replacements().lock() {
-                        map.retain(|_, value| *value != id);
-                    }
-                    if let Ok(mut clicks) = clicks().lock() {
-                        clicks.push_back(TrayAction::Notification(target));
-                    }
+                    clicked(target, token.as_deref());
                     ctx.request_repaint();
                 }
                 "NotificationClosed" => {
                     if let Ok((id, _reason)) = message.body().deserialize::<(u32, u32)>() {
-                        if let Ok(mut shown) = shown().lock() {
-                            shown.remove(&id);
-                        }
-                        if let Ok(mut map) = replacements().lock() {
-                            map.retain(|_, value| *value != id);
-                        }
+                        forget(id);
                     }
                 }
                 _ => {}

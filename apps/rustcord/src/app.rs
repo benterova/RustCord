@@ -93,6 +93,21 @@ pub struct EditState {
 /// Stand-in "server" ID for the Favourites server (no real guild has it).
 pub const FAVORITES: Id = Id(1);
 
+/// Started for a click on a notification: the conversation it was about, if
+/// it came to the account that starts.
+fn clicked_place(account: Option<Id>) -> Option<(Option<Id>, Option<Id>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let target = crate::shown::take_earlier(crate::shown::started_for().id?)?;
+        (target.account == account).then_some((target.guild, Some(target.channel)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = account;
+        None
+    }
+}
+
 fn ready_place(
     store: &Store,
     saved: &mut Option<(Option<Id>, Option<Id>)>,
@@ -946,7 +961,7 @@ impl RustCord {
             poll_undo: Vec::new(),
             notify_undo: HashMap::new(),
             scroll_restore: Default::default(),
-            restore_nav: nav.as_ref().map(|n| (n.guild, n.channel)),
+            restore_nav: clicked_place(session.as_ref().map(|(id, _)| *id)).or_else(|| nav.as_ref().map(|n| (n.guild, n.channel))),
             nav_dirty: Default::default(),
             zoom_unsaved: None,
             drafts: nav.as_ref().map(|n| n.drafts.iter().cloned().collect()).unwrap_or_default(),
@@ -5829,6 +5844,17 @@ fn dev_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
         ("send", _) => dev_action(DevAction::Send(rest.to_string())),
         // `voice-message 3`: the open channel's microphone button held for 3 s (VoiceMessages).
         ("voice-message", [secs, ..]) => dev_action(DevAction::VoiceMessage(*secs)),
+        // `alert 3 <channel> [server]`: in 3 s, a notification from there.
+        #[cfg(target_os = "linux")]
+        ("alert", [secs, ..]) => {
+            // (As text: a float would lose the ids' last digits.)
+            let ids: Vec<u64> = rest.split_whitespace().skip(1).filter_map(|id| id.parse().ok()).collect();
+            if let Some(&channel) = ids.first() {
+                let target = crate::tray::NotificationTarget { account: None, guild: ids.get(1).copied().map(Id), channel: Id(channel) };
+                let n = crate::tray::Notification { title: "Test".into(), text: "A test".into(), avatar: None, target: Some(target) };
+                crate::tray::notify_later(Duration::from_secs_f32(secs.max(0.0)), n);
+            }
+        }
         // `picture /tmp/pic.png`: that file as bytes://pic.png, for `[[clip:…]]`
         // (pictures from the web need https).
         ("picture", _) => {
@@ -6029,6 +6055,8 @@ impl eframe::App for RustCord {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        crate::raise::window_closed();
         self.save_nav();
         self.save_window_place();
         self.close_call_popout();

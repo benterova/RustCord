@@ -5,8 +5,9 @@
 //! RustCord runs as an X11 window (XWayland on a Wayland desktop), and GTK has
 //! to be started on the UI thread and given its events every frame.
 
+use crate::shown::Clicked;
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::MetadataExt;
@@ -161,17 +162,34 @@ const SHOW: &[u8] = b"show\n";
 pub fn ask_other_to_show() -> bool {
     let uid = unsafe { libc::getuid() };
     let Ok(name) = SocketAddr::from_abstract_name(format!("rustcord-{uid}")) else { return false };
-    ask_to_show(&name, uid, Duration::from_secs(3))
+    ask_to_show(&name, uid, Duration::from_secs(3), &crate::shown::started_for())
 }
 
-fn ask_to_show(name: &SocketAddr, uid: u32, timeout: Duration) -> bool {
+/// What follows `SHOW`: the notification this launch was started for and its
+/// activation token, a word each (`-`: none). Listeners before this one read
+/// `SHOW` alone.
+fn click_line(click: &Clicked) -> String {
+    let id = click.id.map_or("-".to_owned(), |id| id.to_string());
+    let token = click.token.as_deref().filter(|t| !t.contains(char::is_whitespace)).unwrap_or("-");
+    format!("{id} {token}\n")
+}
+
+fn read_click(stream: &UnixStream) -> Clicked {
+    let mut line = String::new();
+    let _ = BufReader::new(stream.take(4096)).read_line(&mut line);
+    let mut words = line.split_whitespace();
+    let id = words.next().and_then(|id| id.parse().ok());
+    Clicked { id, token: words.next().filter(|t| *t != "-").map(str::to_owned) }
+}
+
+fn ask_to_show(name: &SocketAddr, uid: u32, timeout: Duration, click: &Clicked) -> bool {
     let Ok(mut stream) = UnixStream::connect_addr(name) else { return false };
     // Abstract names are global. Only this user's instance can take over.
     if peer_uid(&stream) != Some(uid) {
         return false;
     }
     // The word never arrived: start this launch, which replaces the old one.
-    if stream.set_read_timeout(Some(timeout)).is_err() || stream.write_all(SHOW).is_err() {
+    if stream.set_read_timeout(Some(timeout)).is_err() || stream.write_all(&[SHOW, click_line(click).as_bytes()].concat()).is_err() {
         return false;
     }
     let mut reply = [0; 2];
@@ -216,13 +234,22 @@ pub fn replace_running() {
     };
     let can_show = crate::app::single_instance();
     let spawned = std::thread::Builder::new().name("rustcord-instance".into()).spawn(move || loop {
-        let quit = wait_for_request(&listener, uid, can_show);
-        if quit {
+        let Some(click) = wait_for_request(&listener, uid, can_show) else {
             log::info!("RustCord was launched again: closing this one");
             QUIT_ASKED.store(true, Ordering::Relaxed);
-        } else {
-            log::info!("RustCord was launched again: showing the running window");
-            SHOW_ASKED.store(true, Ordering::Relaxed);
+            if let Some(ui) = UI.get() {
+                ui.request_repaint();
+            }
+            continue;
+        };
+        log::info!("RustCord was launched again: showing the running window");
+        // A click on a notification shows the window itself.
+        match click.id {
+            Some(_) => crate::tray::clicked_elsewhere(&click),
+            None => {
+                SHOW_ASKED.store(true, Ordering::Relaxed);
+                crate::raise::raise(click.token.as_deref().unwrap_or_default());
+            }
         }
         if let Some(ui) = UI.get() {
             ui.request_repaint();
@@ -270,8 +297,8 @@ fn take(name: &SocketAddr, wait: Duration) -> std::io::Result<UnixListener> {
     }
 }
 
-/// Wait for a quit or show request from this user; ignore other users.
-fn wait_for_request(listener: &UnixListener, uid: u32, can_show: bool) -> bool {
+/// Wait for a quit (`None`) or show request from this user; ignore other users.
+fn wait_for_request(listener: &UnixListener, uid: u32, can_show: bool) -> Option<Clicked> {
     loop {
         let mut stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -287,11 +314,12 @@ fn wait_for_request(listener: &UnixListener, uid: u32, can_show: bool) -> bool {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
         let mut word = [0; QUIT.len()];
         if stream.read_exact(&mut word).is_ok() {
-            if word[..] == *QUIT { return true; }
+            if word[..] == *QUIT { return None; }
             if word[..] == *SHOW && can_show {
                 // A slow launch may have stopped waiting for the acknowledgement.
+                let click = read_click(&stream);
                 let _ = stream.write_all(b"ok");
-                return false;
+                return Some(click);
             }
         }
     }
@@ -334,23 +362,26 @@ mod tests {
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
         let wait = Duration::from_secs(2);
-        assert!(!ask_to_show(&name, uid, wait));
+        let click = Clicked { id: Some(12), token: Some("a-token".into()) };
+        assert!(!ask_to_show(&name, uid, wait, &click));
         let listener = take(&name, Duration::ZERO).unwrap();
-        assert!(!ask_to_show(&name, uid.wrapping_add(1), wait));
+        assert!(!ask_to_show(&name, uid.wrapping_add(1), wait, &click));
         let (mut foreign, _) = listener.accept().unwrap();
         assert_eq!(foreign.read(&mut [0]).unwrap(), 0);
         // Leave the request queued until after the client times out.
-        assert!(ask_to_show(&name, uid, Duration::from_millis(20)));
-        assert!(!wait_for_request(&listener, uid, true));
+        assert!(ask_to_show(&name, uid, Duration::from_millis(20), &click));
+        assert_eq!(wait_for_request(&listener, uid, true).as_ref(), Some(&click));
+        let sent = click.clone();
         let server = std::thread::spawn(move || {
-            assert!(!wait_for_request(&listener, uid, true));
+            let click = sent;
+            assert_eq!(wait_for_request(&listener, uid, true).as_ref(), Some(&click));
             let (mut old, _) = listener.accept().unwrap();
             let mut word = [0; SHOW.len()];
             old.read_exact(&mut word).unwrap();
             assert_eq!(&word[..], SHOW);
         });
-        assert!(ask_to_show(&name, uid, wait));
-        assert!(!ask_to_show(&name, uid, wait));
+        assert!(ask_to_show(&name, uid, wait, &click));
+        assert!(!ask_to_show(&name, uid, wait, &click));
         server.join().unwrap();
     }
 
@@ -365,7 +396,7 @@ mod tests {
         // The name is held while it runs.
         assert!(take(&name, Duration::from_millis(100)).is_err());
         let answered = std::thread::spawn(move || {
-            assert!(wait_for_request(&running, uid, true));
+            assert!(wait_for_request(&running, uid, true).is_none());
             // Exiting lets go of the name.
             drop(running);
         });

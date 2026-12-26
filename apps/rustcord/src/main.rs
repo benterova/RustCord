@@ -58,6 +58,10 @@ mod invites;
 mod hotkey;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod raise;
+#[cfg(target_os = "linux")]
+mod shown;
 mod markdown;
 mod media_copy;
 mod store;
@@ -116,6 +120,8 @@ fn main() -> eframe::Result<()> {
     cache::make_folders_private();
     #[cfg(target_os = "linux")]
     linux::prefer_x11();
+    #[cfg(target_os = "linux")]
+    shown::take_click();
     // The uninstaller's "delete my saved login": end every saved session at
     // Discord and forget it, with no window.
     if std::env::args().any(|a| a == "--logout-all") {
@@ -201,6 +207,7 @@ fn main() -> eframe::Result<()> {
             #[cfg(target_os = "linux")]
             {
                 linux::keep_x_errors_apart(cc);
+                raise::window_opened(cc);
                 linux::wake_on_quit_request(&cc.egui_ctx);
             }
             #[cfg(target_os = "macos")]
