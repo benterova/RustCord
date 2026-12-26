@@ -259,11 +259,75 @@ struct Viewport {
     /// None for immediate viewports.
     viewport_ui_cb: Option<Arc<DeferredViewportUiCallback>>,
 
+    /// RustCord: see `wayland_frames`. (Above the window, so it is dropped first.)
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    frames: Option<super::wayland_frames::Frames>,
+
     // These three live and die together.
     // TODO(emilk): clump them together into one struct!
     gl_surface: Option<glutin::surface::Surface<glutin::surface::WindowSurface>>,
     window: Option<Arc<Window>>,
     egui_winit: Option<egui_winit::State>,
+}
+
+/// RustCord: how `wayland_frames` is asked. Elsewhere the driver waits, and it
+/// always comes back.
+impl Viewport {
+    /// Whether nobody sees the window
+    fn out_of_sight(&mut self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        return self.frames.as_mut().is_some_and(|frames| frames.out_of_sight());
+        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        false
+    }
+
+    /// Whether the last frame was left out because nobody saw the window
+    fn was_out_of_sight(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        return self.frames.as_ref().is_some_and(|frames| frames.was_out_of_sight());
+        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        false
+    }
+
+    /// The frame is not drawn; one is drawn when somebody sees the window.
+    fn leave_out(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        if let Some(frames) = &mut self.frames {
+            frames.leave_out();
+        }
+    }
+
+    /// Whether to draw what was left out
+    fn wants_frame(&mut self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        return self.frames.as_mut().is_some_and(|frames| frames.wants_frame());
+        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        false
+    }
+
+    /// Wait for the display, then say that the next buffer swap presents a
+    /// frame. False if the display doesn't want one: then don't swap.
+    fn may_present(&mut self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        if let Some(frames) = &mut self.frames {
+            if !frames.wait() {
+                frames.leave_out();
+                return false;
+            }
+            frames.presenting();
+        }
+        true
+    }
+}
+
+/// RustCord: how often the UI of a window out of sight may run at most.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+use super::wayland_frames::{take_hurry, HIDDEN_INTERVAL};
+#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+const HIDDEN_INTERVAL: std::time::Duration = std::time::Duration::ZERO;
+#[cfg(not(all(target_os = "linux", feature = "wayland")))]
+fn take_hurry() -> bool {
+    false
 }
 
 // ----------------------------------------------------------------------------
@@ -608,6 +672,17 @@ impl<'app> WinitApp for GlowWinitApp<'app> {
         Ok(EventResult::Wait)
     }
 
+    fn windows_back_in_sight(&mut self) -> Vec<WindowId> {
+        let Some(running) = &mut self.running else { return Vec::new() };
+        let mut glutin = running.glutin.borrow_mut();
+        let back: Vec<ViewportId> = glutin.viewports.iter_mut().filter_map(|(id, viewport)| viewport.wants_frame().then_some(*id)).collect();
+        for id in &back {
+            // It doesn't wait for the slow pace of a hidden window.
+            running.pace.remove(id);
+        }
+        back.iter().filter_map(|id| glutin.window_from_viewport.get(id).copied()).collect()
+    }
+
     fn window_event(
         &mut self,
         _: &ActiveEventLoop,
@@ -670,7 +745,13 @@ impl<'app> GlowWinitRunning<'app> {
 
         // RustCord: see [`Pace`].
         if let Some(pace) = self.pace.get(&viewport_id) {
-            if Instant::now() < pace.next && self.on_screen.contains_key(&viewport_id) {
+            // (Out of sight, a window that is asked to close doesn't wait, nor
+            // does something picked on the tray icon.)
+            let hidden = self.glutin.borrow().viewports.get(&viewport_id)
+                .filter(|v| v.was_out_of_sight())
+                .map(|v| v.info.events.is_empty() && !take_hurry());
+            let waits = hidden.unwrap_or_else(|| self.on_screen.contains_key(&viewport_id));
+            if waits && Instant::now() < pace.next {
                 return Ok(EventResult::RepaintAt(window_id, pace.next));
             }
         }
@@ -789,7 +870,6 @@ impl<'app> GlowWinitRunning<'app> {
 
         viewport.info.events.clear(); // they should have been processed
         let window = viewport.window.clone().unwrap();
-        let gl_surface = viewport.gl_surface.as_ref().unwrap();
         let egui_winit = viewport.egui_winit.as_mut().unwrap();
 
         egui_winit.handle_platform_output(&window, platform_output);
@@ -808,7 +888,14 @@ impl<'app> GlowWinitRunning<'app> {
         };
         // Update shared textures without tessellating or swapping the
         // hidden root. Invalidate its cached frame for when it comes back.
-        let hidden = has_child && !look.shown && on_screen.contains_key(&viewport_id);
+        // RustCord: nor is anything drawn that nobody sees (see `wayland_frames`).
+        let out_of_sight = viewport.out_of_sight();
+        if out_of_sight {
+            viewport.leave_out();
+        }
+        let gl_surface = viewport.gl_surface.as_ref().unwrap();
+        let egui_winit = viewport.egui_winit.as_mut().unwrap();
+        let hidden = out_of_sight || has_child && !look.shown && on_screen.contains_key(&viewport_id);
         if hidden {
             for (id, delta) in &textures_delta.set {
                 painter.set_texture(*id, delta);
@@ -925,7 +1012,11 @@ impl<'app> GlowWinitRunning<'app> {
                 ))?;
 
             let step = Instant::now();
-            gl_surface.swap_buffers(context)?;
+            if viewport.may_present() {
+                viewport.gl_surface.as_ref().unwrap().swap_buffers(context)?;
+            } else if let Some(last) = on_screen.get_mut(&viewport_id) {
+                last.look.shown = false;
+            }
             egui_glow::painter::PaintCounts::add_time(&egui_glow::painter::PAINTED.swap_us, step);
             frame_timer.resume();
         }
@@ -935,7 +1026,9 @@ impl<'app> GlowWinitRunning<'app> {
             next: started,
             work: std::time::Duration::ZERO,
         });
-        if unchanged {
+        if viewport.was_out_of_sight() {
+            pace.next = started + HIDDEN_INTERVAL;
+        } else if unchanged {
             pace.next = started + interval;
         } else {
             let work = std::time::Duration::from_secs_f32(frame_timer.total_time_sec());
@@ -984,7 +1077,14 @@ impl<'app> GlowWinitRunning<'app> {
         if viewports.len() != 1 {
             return Ok(false);
         }
-        let Some(viewport) = viewports.get(&ViewportId::ROOT) else { return Ok(false) };
+        let Some(viewport) = viewports.get_mut(&ViewportId::ROOT) else { return Ok(false) };
+        if viewport.out_of_sight() {
+            viewport.leave_out();
+            if let Some(on_screen) = self.on_screen.get_mut(&ViewportId::ROOT) {
+                on_screen.look.shown = false;
+            }
+            return Ok(true);
+        }
         let (Some(window), Some(surface), Some(last)) = (&viewport.window, &viewport.gl_surface, &self.replay) else { return Ok(false) };
         // (A window that was resized, or lost its pixels, has no frame in `on_screen`.)
         let Some(on_screen) = self.on_screen.get_mut(&ViewportId::ROOT) else { return Ok(false) };
@@ -1004,7 +1104,11 @@ impl<'app> GlowWinitRunning<'app> {
         let context = current_gl_context
             .as_ref()
             .ok_or(egui_glow::PainterError::from("failed to get current context to swap buffers".to_owned()))?;
-        surface.swap_buffers(context)?;
+        if viewport.may_present() {
+            viewport.gl_surface.as_ref().unwrap().swap_buffers(context)?;
+        } else {
+            on_screen.look.shown = false;
+        }
         egui_glow::painter::PaintCounts::add_time(&counts.swap_us, step);
         on_screen.at = Instant::now();
         let pace = self.pace.entry(ViewportId::ROOT).or_insert(Pace { next: started, work });
@@ -1361,6 +1465,8 @@ impl GlutinWindowContext {
                 actions_requested: Default::default(),
                 viewport_ui_cb: None,
                 gl_surface: None,
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                frames: None,
                 window: window.map(Arc::new),
                 egui_winit: None,
             },
@@ -1504,8 +1610,17 @@ impl GlutinWindowContext {
 
             // try setting swap interval. but its not absolutely necessary, so don't panic on failure.
             log::trace!("made context current. setting swap interval for surface");
-            if let Err(err) = gl_surface.set_swap_interval(&current_gl_context, self.swap_interval)
-            {
+            #[allow(unused_mut)]
+            let mut swap_interval = self.swap_interval;
+            // RustCord: on Wayland `wayland_frames` waits, not the driver.
+            #[cfg(all(target_os = "linux", feature = "wayland"))]
+            if swap_interval != glutin::surface::SwapInterval::DontWait {
+                viewport.frames = super::wayland_frames::Frames::new(&window);
+                if viewport.frames.is_some() {
+                    swap_interval = glutin::surface::SwapInterval::DontWait;
+                }
+            }
+            if let Err(err) = gl_surface.set_swap_interval(&current_gl_context, swap_interval) {
                 log::warn!("Failed to set swap interval due to error: {err}");
             }
 
@@ -1701,6 +1816,8 @@ fn initialize_or_update_viewport(
                 window: None,
                 egui_winit: None,
                 gl_surface: None,
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                frames: None,
             })
         }
 
@@ -1720,6 +1837,10 @@ fn initialize_or_update_viewport(
                     ids.this,
                     viewport.builder.title
                 );
+                #[cfg(all(target_os = "linux", feature = "wayland"))]
+                {
+                    viewport.frames = None;
+                }
                 viewport.window = None;
                 viewport.egui_winit = None;
                 viewport.gl_surface = None;
@@ -1828,11 +1949,7 @@ fn render_immediate_viewport(
 
     viewport.info.events.clear(); // they should have been processed
 
-    let (Some(egui_winit), Some(window), Some(gl_surface)) = (
-        &mut viewport.egui_winit,
-        &viewport.window,
-        &viewport.gl_surface,
-    ) else {
+    let (Some(window), Some(gl_surface)) = (&viewport.window, &viewport.gl_surface) else {
         return;
     };
 
@@ -1865,12 +1982,16 @@ fn render_immediate_viewport(
 
     {
         crate::profile_scope!("swap_buffers");
-        if let Err(err) = gl_surface.swap_buffers(current_gl_context) {
-            log::error!("swap_buffers failed: {err}");
+        if viewport.may_present() {
+            if let Err(err) = viewport.gl_surface.as_ref().unwrap().swap_buffers(current_gl_context) {
+                log::error!("swap_buffers failed: {err}");
+            }
         }
     }
 
-    egui_winit.handle_platform_output(window, platform_output);
+    if let (Some(egui_winit), Some(window)) = (&mut viewport.egui_winit, &viewport.window) {
+        egui_winit.handle_platform_output(window, platform_output);
+    }
 
     event_loop_context::with_current_event_loop(|event_loop| {
         glutin.handle_viewport_output(event_loop, egui_ctx, &viewport_output);

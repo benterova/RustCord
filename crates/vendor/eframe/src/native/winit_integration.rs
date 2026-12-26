@@ -72,6 +72,12 @@ pub trait WinitApp {
 
     fn save_and_destroy(&mut self);
 
+    /// RustCord: the windows that drew nothing while nobody saw them, and have
+    /// to draw now (see `wayland_frames`).
+    fn windows_back_in_sight(&mut self) -> Vec<WindowId> {
+        Vec::new()
+    }
+
     fn run_ui_and_paint(
         &mut self,
         event_loop: &ActiveEventLoop,

@@ -181,6 +181,9 @@ pub use native::file_storage::storage_dir;
 #[cfg(feature = "glow")]
 pub use native::{show_video_frame, DISPLAY_HZ};
 
+#[cfg(all(target_os = "linux", feature = "glow", feature = "wayland"))]
+pub use native::hurry;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon_data;
 

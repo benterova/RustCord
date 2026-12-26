@@ -193,6 +193,14 @@ features = [
     "Win32_System_Com",
 ]
 
+# RustCord: src/native/wayland_frames.rs, on winit's own connection.
+[target."cfg(target_os = \"linux\")".dependencies.libc]
+version = "0.2"
+
+[target."cfg(target_os = \"linux\")".dependencies.wayland-client]
+version = "0.31"
+features = ["system"]
+
 [target."cfg(not(target_arch = \"wasm32\"))".dependencies.egui-wgpu]
 version = "0.29.1"
 features = ["winit"]

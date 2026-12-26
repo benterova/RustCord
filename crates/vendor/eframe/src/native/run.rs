@@ -265,6 +265,10 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
             log::trace!("Woke up to check next_repaint_time");
         }
 
+        for window_id in self.winit_app.windows_back_in_sight() {
+            self.windows_next_repaint_times.insert(window_id, Instant::now());
+        }
+
         self.check_redraw_requests(event_loop);
     }
 
